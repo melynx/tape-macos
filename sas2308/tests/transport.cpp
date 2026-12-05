@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "../driver/Transport.hpp"
+#include <cassert>
+#include <vector>
+#include <cstdlib>
+
+// Simulate the PCI BAR and the DMA objects visible to firmware. The firmware
+// model reads the request bytes and device addresses produced by the driver.
+struct PCI {
+    uint16_t command = 0;
+    uint32_t state = mpi2::ready, low = 0;
+    uint64_t ms = 0, base = 0x101000000, requests = 0, post = 0, freeQ = 0;
+    uint64_t addressOnBus = 0x5000000000001234;
+    bool flushFails = false;
+    uint8_t *ram = nullptr;
+    unsigned hostPost = 0, hostFree = 31, fwFree = 0, phase = 0, words = 0, half = 0, reqBytes = 0;
+    bool badAddress = false, stopReply = false, closed = false;
+    std::vector<uint32_t> message;
+    std::vector<uint16_t> response;
+    std::vector<uint8_t> opcodes;
+    void ConfigurationRead16(unsigned, uint16_t *v) {
+        *v = command;
+    }
+    void ConfigurationWrite16(unsigned, uint16_t v) {
+        command = v;
+    }
+    void Close(void *, unsigned) {
+        assert(!(command & 4));
+        closed = true;
+    }
+    uint8_t *ptr(uint64_t a, size_t size) {
+        assert(a >= base && size <= 65536 && a - base <= 65536 - size);
+        return ram + (a - base);
+    }
+    static uint64_t get64(const uint8_t *p) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return v;
+    }
+    void accept() {
+        auto p = reinterpret_cast<const uint8_t *>(message.data());
+        uint8_t bytes[64]{};
+        bytes[3] = p[3];
+        bytes[2] = 16;
+        if (p[3] == 3) {
+            assert(words == 3);
+            bytes[1] = 2;
+            bytes[0x18] = 16;
+            bytes[0x24] = 32;
+            bytes[0x30] = 2;
+            bytes[0x34] = 64;
+            bytes[0x36] = 16;
+        } else {
+            assert(p[3] == 2 && words == 18 && p[0] == 4);
+            reqBytes = mpi2::le16(p + 26) * 4;
+            assert(reqBytes == 128);
+            fwFree = 0;
+            requests = get64(p + 40);
+            post = get64(p + 48);
+            freeQ = get64(p + 56);
+            assert(mpi2::le16(p + 28) == 32 && mpi2::le16(p + 30) == 32);
+        }
+        response.resize(32);
+        memcpy(response.data(), bytes, 64);
+        half = 0;
+        phase = 3;
+    }
+    uint32_t read(unsigned reg) {
+        if (reg == 0x30)
+            return phase == 1 || phase == 3 || phase == 4;
+        if (reg != 0)
+            return 0;
+        return state | ((phase > 0 && phase < 4) ? mpi2::active : 0) |
+               (phase == 3 ? response.at(half) : 0);
+    }
+    void submit(uint32_t high) {
+        if (stopReply)
+            return;
+        assert(command & 4);
+        auto p = ptr(requests + reqBytes, reqBytes);
+        assert(low >> 16 == 1);
+        auto address = sas::get32(ptr(freeQ + fwFree * 4, 4));
+        uint64_t desc = uint64_t(address) << 32 | 0x10001;
+        auto r = ptr((base & 0xffffffff00000000ull) | address, 64);
+        memset(r, 0, 64);
+        r[2] = 12;
+        r[3] = p[3];
+        if (p[3] == 4) {
+            assert((low & 0xff) == 8 && p[6] == 0x12 && p[0x17] == 15);
+            assert(p[31] == 0xd3); // a terminal simple element, including for the header request
+            r[0x17] = 15;
+            r[4] = 14;
+            if (p[0] == 1) {
+                assert((sas::get32(p + 28) & 0xffffff) == 56);
+                auto page = ptr(get64(p + 32), 56);
+                memset(page, 0, 56);
+                sas::put64(page + 12, addressOnBus);
+                page[24] = 0x45;
+                page[32] = 1;
+                sas::put32(page + 28, 0x401);
+            } else
+                assert(!p[0]);
+        } else if (!p[3]) {
+            assert(high >> 16 == 0x45 && (low & 0xff) == 0 && mpi2::le16(p) == 0x45 &&
+                   p[0x14] == 24);
+            opcodes.push_back(p[64]);
+            sas::put16(r, 0x45);
+            const auto n = sas::get32(p + 28);
+            if (p[64] == 0x0a) {
+                assert(n == 64 && sas::get32(p + 60) == 0x01000000u);
+                assert(sas::get32(p + 96) == (0xd7000000u | n));
+                assert(ptr(get64(p + 100), n)[0] == 0x5a);
+                sas::put32(r + 20, n);
+            } else {
+                assert(sas::get32(p + 60) == (n ? 0x02000000u : 0));
+                assert(sas::get32(p + 96) == (0xd3000000u | n));
+            }
+            if (p[64] == 0x12) {
+                assert(n == 96);
+                ptr(get64(p + 100), n)[0] = 1;
+                sas::put32(r + 20, 36);
+                r[14] = 0x45;
+            } else if (p[64] == 8) {
+                r[12] = 2;
+                r[13] = 1;
+                sas::put32(r + 24, 18);
+                ptr((base & 0xffffffff00000000ull) | sas::get32(p + 12), 96)[2] = 0x80;
+            } else {
+                assert(p[64] == 0 || p[64] == 0x0a || p[64] == 0x10);
+                if (p[64] == 0x10 && flushFails)
+                    r[12] = 2;
+                else
+                    desc = 0x10000;
+            }
+        } else
+            assert(p[3] == 6);
+        if (desc & 1)
+            fwFree = (fwFree + 1) % 32;
+        if (badAddress)
+            desc = 0xbadbad0000010001ull;
+        sas::put64(ptr(post + hostPost * 8, 8), desc);
+    }
+    void write(unsigned reg, uint32_t value) {
+        if (reg == 0) {
+            if (value == 0x40000000 && !phase) {
+                state = mpi2::ready;
+                return;
+            }
+            if (!phase) {
+                assert(value >> 24 == 0x42);
+                words = (value >> 16) & 255;
+                message.clear();
+                phase = 1;
+            } else {
+                assert(phase == 2);
+                message.push_back(value);
+                if (message.size() == words)
+                    accept();
+            }
+        } else if (reg == 0x30) {
+            if (phase == 1)
+                phase = 2;
+            else if (phase == 3 && ++half == response.size())
+                phase = 4;
+            else if (phase == 4) {
+                if (message[0] >> 24 == 2)
+                    state = 0x20000000;
+                phase = 0;
+            }
+        } else if (reg == 0xc0)
+            low = value;
+        else if (reg == 0xc4)
+            submit(value);
+        else if (reg == 0x6c)
+            hostPost = value;
+        else if (reg == 0x48)
+            hostFree = value;
+    }
+};
+struct Buffer {
+    uint8_t *bytes = nullptr;
+    uint64_t address = 0;
+    PCI *pci = nullptr;
+    int create(PCI *p, size_t n) {
+        pci = p;
+        address = p->base;
+        bytes = (uint8_t *)calloc(1, n);
+        p->ram = bytes;
+        return !bytes;
+    }
+    void release() {
+        if (bytes) {
+            assert(pci->closed);
+            free(bytes);
+            bytes = nullptr;
+        }
+    }
+};
+struct Registers {
+    PCI *pci = nullptr;
+    uint64_t now() {
+        return pci->ms;
+    }
+    void pause() {
+        ++pci->ms;
+    }
+    uint32_t read(unsigned reg) {
+        return pci->read(reg);
+    }
+    void write(unsigned reg, uint32_t v) {
+        pci->write(reg, v);
+    }
+};
+int main() {
+    for (bool malformed : {false, true}) {
+        PCI pci;
+        sas::Transport<Registers, Buffer, void> core;
+        core.opened = true;
+        core.io.pci = &pci;
+        assert(core.initialize());
+        assert(core.discover());
+        assert(core.target == 0x45 && pci.opcodes == std::vector<uint8_t>{0x12});
+        uint8_t cdb[6] = {};
+        sas::Completion result;
+        for (unsigned i = 0; i < 100; i++)
+            assert(core.execute(core.target, cdb, 6, 0, 0, 0, 1, result));
+        cdb[0] = 8;
+        assert(core.execute(core.target, cdb, 6, 2, pci.base + 8192, 64, 1, result));
+        assert(result.status == 2 && result.senseCount == 18 && result.sense[2] == 0x80);
+        cdb[0] = 0x0a;
+        cdb[4] = 64;
+        pci.ram[8192] = 0x5a;
+        assert(!allowedTapeCommand(cdb, 6, 2, 64));
+        assert(!allowedTapeCommand(cdb, 6, 1, 63));
+        assert(core.execute(core.target, cdb, 6, 1, pci.base + 8192, 64, 5, result));
+        cdb[1] = cdb[4] = 1;
+        assert(allowedTapeCommand(cdb, 6, 1, 64));
+        cdb[0] = 0x10;
+        cdb[1] = 0;
+        assert(!allowedTapeCommand(cdb, 6, 0, 0)); // A real filemark would modify the tape.
+        cdb[4] = 0;
+        assert(core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
+        auto before = pci.opcodes.size();
+        assert(core.disconnect() && pci.opcodes.size() == before && pci.closed);
+        assert(!core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
+        pci.closed = false;
+        core.opened = true;
+        assert(core.initialize());
+        ++pci.addressOnBus;
+        assert(!core.discover());
+        --pci.addressOnBus;
+        assert(core.discover());
+        const uint8_t write[6] = {0x0a, 0, 0, 0, 64};
+        pci.ram[8192] = 0x5a;
+        assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result));
+        pci.flushFails = true;
+        assert(!core.disconnect() && core.opened && pci.opcodes.back() == 0x10);
+        pci.flushFails = false;
+        assert(core.disconnect() && !core.opened && pci.opcodes.back() == 0x10);
+        pci.closed = false;
+        core.opened = true;
+        assert(core.initialize() && core.discover());
+        uint8_t control[16];
+        sas::controlCDB(control, sas::AdapterControl::reconnect);
+        assert(sas::parseControl(control, 16, 0, 0) == sas::AdapterControl::reconnect);
+        assert(sas::parseControl(control, 16, 1, 1) == sas::AdapterControl::none);
+        control[15] = 7;
+        assert(sas::parseControl(control, 16, 0, 0) == sas::AdapterControl::none);
+        assert(!allowedTapeCommand(control, 16, 0, 0));
+        auto accepted = pci.opcodes.size();
+        for (auto op : {0x0a, 0x19, 0x04, 0x15, 0x1b, 0x8a, 0x80, 0xb5, 0xff}) {
+            cdb[0] = op;
+            assert(!core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
+        }
+        assert(accepted == pci.opcodes.size());
+        cdb[0] = 8;
+        assert(!allowedTapeCommand(cdb, 6, 1, 64));
+        assert(!allowedTapeCommand(cdb, 5, 2, 64));
+        pci.badAddress = malformed;
+        pci.stopReply = !malformed;
+        assert(!core.execute(core.target, cdb, 6, 2, pci.base + 8192, 64, 5, result));
+        assert(pci.closed && !(pci.command & 4));
+        core.shutdown();
+    }
+}

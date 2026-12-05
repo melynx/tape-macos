@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <signal.h>
 
+namespace qle_tape {
 struct Reply {
     IOReturn error = kIOReturnError;
     SCSITaskStatus status = kSCSITaskStatus_No_Status;
@@ -528,7 +529,7 @@ static int stream(Device &device, bool writing, uint32_t block) {
     stats.complete = true;
     return 0;
 }
-int main(int argc, char **argv) {
+int run(int argc, char **argv, io_service_t endpoint) {
     signal(SIGPIPE, SIG_IGN);
     uint64_t selected = 0, block = 0, timeout = 0;
     int index = 1;
@@ -602,7 +603,14 @@ int main(int argc, char **argv) {
         usage();
         return 2;
     }
-    auto found = devices();
+    // The unified CLI retains the exact registry endpoint selected during discovery.
+    std::vector<io_service_t> found;
+    if (endpoint) {
+        IOObjectRetain(endpoint);
+        found.push_back(endpoint);
+    } else {
+        found = devices();
+    }
     io_service_t chosen = 0;
     unsigned matches = 0;
     for (auto service : found) {
@@ -802,3 +810,10 @@ int main(int argc, char **argv) {
         report(r);
     return r.good() ? 0 : 1;
 }
+} // namespace qle_tape
+
+#ifndef TAPE_UNIFIED
+int main(int argc, char **argv) {
+    return qle_tape::run(argc, argv, IO_OBJECT_NULL);
+}
+#endif

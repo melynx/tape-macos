@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>SAS2308 Driver</string>
+	<key>CFBundleDisplayName</key>
+	<string>SAS2308 Driver</string>
+	<key>CFBundlePackageType</key>
+	<string>DEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.0</string>
+	<key>CFBundleVersion</key>
+	<string>5</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>SAS2308Driver</key>
+		<dict>
+			<key>SAS2308CoordinatedDisconnect</key>
+			<true/>
+			<key>IOClass</key>
+			<string>IOUserSCSIParallelInterfaceController</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x00871000</string>
+			<key>IOPCISecondaryMatch</key>
+			<string>0x30301000</string>
+			<key>IOPCITunnelCompatible</key>
+			<true/>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOUserClass</key>
+			<string>SAS2308Driver</string>
+			<key>IOUserServerName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			<key>CFBundleIdentifierKernel</key>
+			<string>com.apple.iokit.IOSCSIParallelFamily</string>
+			<key>Protocol Characteristics</key>
+			<dict>
+				<key>Physical Interconnect</key>
+				<string>SAS</string>
+				<key>Physical Interconnect Location</key>
+				<string>External</string>
+				<key>SCSI Domain Identifier</key>
+				<integer>0</integer>
+				<key>SCSI Initiator Identifier</key>
+				<integer>1</integer>
+			</dict>
+		</dict>
+	</dict>
+	<key>OSBundleUsageDescription</key>
+	<string>Access sequential-access tape drives through the LSI SAS 9207-4i4e adapter.</string>
+</dict>
+</plist>

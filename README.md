@@ -1,93 +1,96 @@
-# QLE2560 for macOS
+# tape-macos
 
-Experimental native DriverKit Fibre Channel initiator for the QLogic QLE2560,
-with a tape-control CLI. Developed and tested on an Apple M4 Pro running macOS 26,
-with a Thunderbolt PCIe enclosure and one directly connected HP Ultrium 6-SCSI
-LTO-6 drive (firmware 25LS, 8 Gb FC).
+`tape` is a command-line tool for SAS and Fibre Channel tape drives on Apple silicon Macs.
+It discovers drives through macOS's SCSI task interface and selects the matching DriverKit
+controller. Both drivers have been tested on an M4 Pro running macOS 26 with a Thunderbolt
+PCIe enclosure and a directly attached LTO‑6 drive.
 
-## Status
+| Adapter | Tested drive | Tape operations |
+| --- | --- | --- |
+| LSI SAS 9207-4i4e (SAS2308), build 5 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, positioning, single-record append at end of data with byte-for-byte verification |
+| QLogic QLE2560, version 0.19.0 | HP Ultrium 6-SCSI, firmware 25LS, 8 Gb Fibre Channel | Variable-block streaming reads and writes, filemarks, positioning, tape health and diagnostics |
 
-Version **0.19.0** implements firmware loading, NVRAM/WWN validation, DMA queues,
-interrupts with polling fallback, direct FC discovery, SCSI command transport,
-sense/residual handling, task timeout/abort, and coordinated shutdown/recovery.
-Matching is currently restricted to PCI `1077:2532`, subsystem `1077:015c`.
+The SAS driver matches PCI `1000:0087`, subsystem `1000:3030`. The FC driver matches
+`1077:2532`, subsystem `1077:015c`. Both support software safe-disconnect and reconnect.
+These are experimental drivers. Use scratch media when evaluating writes. See the
+[SAS2308 driver guide](sas2308/README.md) and [QLE2560 compatibility notes](docs/limitations.md).
 
-`qle-tape` provides tape read/write streams, filemarks, positioning, diagnostics,
-and software safe-disconnect/reconnect. It currently discovers only devices
-attached through this driver. There is no `/dev/st0` or `/dev/nst0` interface.
+## Build and use the unified CLI
 
-See [compatibility and limitations](docs/limitations.md) before using the driver.
-
-**Use scratch media while evaluating this driver.** Unexpected removal during
-writing can leave an unreadable terminal record and an incomplete backup.
-Ready status alone does not prove data integrity. Failed writes are never
-replayed automatically. This is experimental software, not a broadly qualified
-storage driver; other adapters, drives, FC switches and backup applications have
-not been validated.
-
-## Build
-
-Requires Apple silicon, full Xcode with DriverKit and SCSIControllerDriverKit SDKs,
-Python 3, and ripgrep (`rg`) for the test script. The project targets macOS 26 and DriverKit 25.5.
+From the root of this repository on a Mac with Xcode installed, run:
 
 ```sh
-/bin/sh scripts/test.sh
+make
+build/tape --help
+build/tape list
+build/tape status
+build/tape position
+```
+
+Install and activate the driver for your adapter before running `list`. Each row shows the
+registry ID, adapter and drive model. With one drive connected, commands select it
+automatically. With multiple drives, pass the ID reported by `list`, for example
+`build/tape --device ID status`. IDs can change when hardware reattaches.
+
+`read` streams from the current position through the next filemark or end of data.
+Redirect binary output to a file. `rewind` and `seek OBJECT` change tape position.
+For a software cycle, run `build/tape safe-disconnect` and wait for success, then run
+`build/tape reconnect` and check `build/tape status` before resuming tape I/O.
+
+### Writing to scratch media
+
+- **SAS2308** — `build/tape append-record FILE` appends one record at end of data,
+  flushes it, locates its saved logical object and compares the readback with the input
+  file. It leaves the tape after that record. The hardware reconnect test can verify
+  the same record again after a software cycle. [SAS2308 commands and tests](sas2308/README.md)
+- **QLE2560** — `build/tape write` streams stdin at the current tape position and writes
+  a terminating filemark on success. Position the tape explicitly before writing because
+  a write can replace existing data. For archive and restore examples, see the
+  [QLE2560 tape guide](docs/tape-usage.md).
+
+Unexpected removal during writing can leave an incomplete backup. Neither driver
+automatically replays a failed write. Verify the data after recovery.
+
+## Build, sign and activate a driver
+
+Driver builds require full Xcode with the DriverKit and SCSIControllerDriverKit SDKs.
+The projects target macOS 26 and DriverKit 25.5. To build both unsigned apps:
+
+```sh
 /bin/sh scripts/build.sh
+make -C sas2308 all
 ```
 
-The build verifies the pinned firmware SHA-256 and generates its embedded header.
-Outputs are `build/qle-tape` and the unsigned containing app at
-`build/DerivedData/Build/Products/Debug/QLE2560 Driver.app`.
-Tests cover protocol encoding, firmware/NVRAM parsing, reset/mailbox faults,
-request ownership, sense/residual handling and shutdown state transitions, using
-AddressSanitizer/UndefinedBehaviorSanitizer and Python tests. They do not emulate
-the complete hardware or macOS kernel DMA bookkeeping.
+For hardware use, open the project for the adapter in Xcode. Select your development
+team for the app and extension targets, and use App IDs and provisioning profiles
+with the required entitlements. The app needs system-extension installation. The
+extension needs DriverKit, PCI transport and SCSI controller access. The development
+PCI entitlement is broader than the hardware match.
 
-## Signing and loading
+| Adapter | Xcode project | App scheme | App and extension identifiers |
+| --- | --- | --- | --- |
+| QLE2560 | [QLE2560Driver.xcodeproj](QLE2560Driver.xcodeproj) | `QLE2560DriverApp` | `org.iiyume.qle2560`, `org.iiyume.qle2560.driver` |
+| SAS2308 | [SAS2308Driver.xcodeproj](sas2308/SAS2308Driver.xcodeproj) | `SAS2308DriverApp` | `org.iiyume.sas2308`, `org.iiyume.sas2308.driver` |
 
-Open `QLE2560Driver.xcodeproj` in Xcode and select your development team for both
-targets. Use app identifiers and provisioning profiles belonging to your team;
-the checked-in identifiers are `org.iiyume.qle2560` for the app and
-`org.iiyume.qle2560.driver` for the extension. The app's
-embedded-extension identifier in `app/main.m` must match the driver's identifier.
-Changing either identifier requires a matching App ID and provisioning profile;
-the driver App ID must have the required DriverKit capabilities enabled.
-Required capabilities include DriverKit, PCI transport and SCSI controller support,
-plus system-extension installation for the containing app. See the entitlement
-files under `app/` and `driver/`; development PCI entitlement scope is broader than
-the device match. No certificates, private keys or provisioning profiles are included.
+If you change the extension identifier, update the containing app's activation request
+to match. Install the signed app in `/Applications`, activate the extension in the app and
+approve it in macOS. Power on the drive before attaching the adapter. Confirm that
+`build/tape list` displays the drive. Both standalone tools, `qle-tape` and `sas-tape`,
+also build with their respective drivers.
 
-Install the signed containing app in `/Applications`, request activation in the
-app, and complete macOS's driver approval. Registration is separate from actual
-hardware attachment. System Integrity Protection can remain enabled. No signed installer or
-notarized public binary release is provided by this source repository.
+## Tests
 
-Fault injection is compiled out by default in Debug and Release.
-
-## Usage
-
-See [tape and tar usage](docs/tape-usage.md). Writes replace tape contents at the
-current position; select and position a disposable cartridge first.
-
-```sh
-set -o pipefail
-build/qle-tape list
-build/qle-tape status
-build/qle-tape rewind
-tar --format pax -cf - folder | build/qle-tape write
-build/qle-tape safe-disconnect
-```
-
-Only a successful `safe-disconnect` response confirms planned removal. After
-software `reconnect`, wait for discovery and check status before further I/O.
+Run `make test` with Python 3 and ripgrep installed. It exercises unified CLI routing
+and the driver protocol and transport suites, including simulated DMA replies, discovery,
+timeouts and shutdown. The QLE build verifies its pinned firmware hash. The test command
+runs locally without tape hardware. The [SAS2308 guide](sas2308/README.md) includes
+separate commands for testing readback and reconnect on a real cartridge.
 
 ## License and provenance
 
-Driver, protocol and helper code use **GPL-2.0-only**; see [LICENSE](LICENSE).
-The Linux qla2xxx reference version and source URL are recorded in
-`references/upstream/SOURCE.txt`.
-
-The unmodified QLogic firmware is separately licensed under
-[firmware/LICENCE.qla2xxx](firmware/LICENCE.qla2xxx); provenance is recorded in
-`firmware/SOURCE.txt`. Its license limits use to QLogic-authorized products.
-Both license texts and firmware provenance are included in the built app.
+Driver and CLI code are licensed under [GPL-2.0-only](LICENSE). See the
+[QLE2560 reference sources](references/upstream/SOURCE.txt) and
+[SAS2308 source notes](sas2308/README.md#source). The SAS2308 uses on-card firmware.
+The QLogic firmware is separately licensed for QLogic-authorized products. Its
+[license](firmware/LICENCE.qla2xxx) and [provenance](firmware/SOURCE.txt) are included
+in the QLE2560 app.
