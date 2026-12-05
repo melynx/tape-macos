@@ -10,6 +10,7 @@ struct PCI {
     uint16_t command = 0;
     uint32_t state = mpi2::ready, low = 0, interruptMask = 0;
     uint64_t ms = 0, base = 0x101000000, requests = 0, post = 0, freeQ = 0;
+    uint64_t replyAt = UINT64_MAX;
     uint64_t addressOnBus = 0x5000000000001234;
     bool flushFails = false, highPriority = false, holdIO = false, targetLost = false;
     bool completeOriginal = true, originalFirst = false;
@@ -238,7 +239,8 @@ struct Registers {
     }
     void pauseForReply() { pause(); }
     void pause() {
-        ++pci->ms;
+        if (++pci->ms == pci->replyAt)
+            pci->postReply(0x10000);
     }
     uint32_t read(unsigned reg) {
         return pci->read(reg);
@@ -309,9 +311,48 @@ static void drainTimeoutTest() {
     assert(!core.finishDrain()); // outstanding buffer was never confirmed
 }
 
+static void disconnectBudgetTest() {
+    PCI pci;
+    sas::Transport<Registers, Buffer, void> core;
+    core.opened = true;
+    core.io.pci = &pci;
+    assert(core.initialize() && core.discover());
+
+    // The selected LUN was never written through this controller instance.
+    assert(core.sequentialLUN(1, 0x40));
+    pci.flushFails = true;
+    assert(core.beginDisconnect(0));
+    assert(!core.disconnect(1, 0x40) && core.opened);
+    assert(pci.opcodes.back() == 0x10 && pci.commandLUNs.back() == 1);
+    core.endDisconnect();
+    pci.flushFails = false;
+
+    assert(core.beginDisconnect(900000));
+    pci.ms += 60000;
+    auto previous = pci.opcodes.size();
+    assert(!core.disconnect(0, 0) && pci.opcodes.size() == previous);
+    core.endDisconnect();
+
+    // Time spent behind queued I/O is deducted from the selected LUN flush.
+    assert(core.beginDisconnect(20));
+    pci.ms += 17;
+    pci.holdIO = true;
+    pci.replyAt = pci.ms + 4;
+    const auto limit = core.disconnectLimit();
+    assert(limit - pci.ms == 3);
+    assert(!core.disconnect(1, 0x40) && core.opened && pci.ms == limit + 1);
+    // The late flush retired its DMA, but cannot close the still-usable adapter.
+    pci.holdIO = false;
+    core.beginDrain(10);
+    core.endDisconnect();
+    assert(core.draining()); // disconnect completion cannot reopen admission during sleep
+    core.shutdown();
+}
+
 int main() {
     managementTest();
     drainTimeoutTest();
+    disconnectBudgetTest();
     for (bool malformed : {false, true}) {
         PCI pci;
         sas::Transport<Registers, Buffer, void> core;
@@ -351,7 +392,11 @@ int main() {
         cdb[4] = 0;
         assert(core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
         auto before = pci.opcodes.size();
-        assert(core.disconnect() && pci.opcodes.size() == before && pci.closed);
+        assert(core.beginDisconnect(90000));
+        assert(!core.beginDisconnect(90000));
+        assert(core.disconnect(0, 0) && pci.opcodes.size() == before + 1 && pci.closed);
+        assert(pci.opcodes.back() == 0x10 && pci.commandLUNs.back() == 0);
+        core.endDisconnect();
         assert(!core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
         pci.closed = false;
         core.opened = true;
@@ -366,10 +411,15 @@ int main() {
         assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result));
         assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result, 1, 0x40));
         pci.flushFails = true;
-        assert(!core.disconnect() && core.opened && pci.opcodes.back() == 0x10);
+        assert(core.beginDisconnect(90000));
+        assert(!core.disconnect(1, 0x40) && core.opened && pci.opcodes.back() == 0x10);
+        assert(pci.commandLUNs.back() == 1); // selected first even when lower LUN 0 is dirty
+        core.endDisconnect();
         pci.flushFails = false;
-        assert(core.disconnect() && !core.opened && pci.opcodes.back() == 0x10);
-        assert(pci.commandLUNs[pci.commandLUNs.size() - 2] == 0 && pci.commandLUNs.back() == 1);
+        assert(core.beginDisconnect(90000));
+        assert(core.disconnect(1, 0x40) && !core.opened && pci.opcodes.back() == 0x10);
+        core.endDisconnect();
+        assert(pci.commandLUNs[pci.commandLUNs.size() - 2] == 1 && pci.commandLUNs.back() == 0);
         pci.closed = false;
         core.opened = true;
         assert(core.initialize() && core.discover());

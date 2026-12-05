@@ -41,6 +41,11 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
     uint8_t lunMethod[256]{};
     // Main queue closes admission and shortens the in-flight worker deadline.
     std::atomic<uint64_t> drainDeadline{UINT64_MAX};
+    std::atomic<uint64_t> disconnectDeadline{UINT64_MAX};
+    uint64_t ioDeadline() const {
+        const auto power = drainDeadline.load(), disconnect = disconnectDeadline.load();
+        return power < disconnect ? power : disconnect;
+    }
     uint8_t *request() {
         return dma.bytes + requestSize;
     }
@@ -121,7 +126,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
                !(mpi2::le16(r.data + 14) & 0x7fff) && (r.data[4] == 0 || r.data[4] == 8);
     }
     bool submit(bool scsi, uint16_t handle, unsigned timeout, uint8_t *reply, size_t capacity) {
-        if (!online || io.now() >= drainDeadline.load())
+        if (!online || deadlineExpired())
             return false;
         const uint8_t function = request()[3];
         const uint8_t lun = request()[0x35];
@@ -130,7 +135,10 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         bool done = false, timedOut = false, external = false, tmPending = false;
         TaskAction action = TaskAction::abortTask;
         uint64_t tmDeadline = 0;
-        while (io.now() < drainDeadline.load()) {
+        // Once a SCSI request is on the wire, retain its DMA until its own
+        // completion or normal abort. The independent disconnect timer can
+        // fail the control without stranding this command at the target.
+        while (io.now() < (scsi ? drainDeadline.load() : ioDeadline())) {
             if (tmPending && io.now() >= tmDeadline)
                 break;
             if (!timedOut && !done && io.now() >= deadline) {
@@ -216,7 +224,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             return;
         }
         const uint64_t deadline = io.now() + 5000;
-        while (io.now() < deadline && io.now() < drainDeadline.load()) {
+        while (io.now() < deadline && !deadlineExpired()) {
             Received r;
             const auto state = poll(r);
             if (state == Poll::waiting) {
@@ -235,6 +243,16 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         management.finish(false);
     }
     bool draining() const { return drainDeadline.load() != UINT64_MAX; }
+    uint64_t disconnectLimit() const { return disconnectDeadline.load(); }
+    bool disconnectPending() const { return disconnectDeadline.load() != UINT64_MAX; }
+    bool deadlineExpired() { return io.now() >= ioDeadline(); }
+    // Called on the default queue, before dispatching the control to the worker.
+    bool beginDisconnect(unsigned timeoutMs) {
+        uint64_t idle = UINT64_MAX;
+        const unsigned budget = timeoutMs && timeoutMs < 60000 ? timeoutMs : 60000;
+        return disconnectDeadline.compare_exchange_strong(idle, io.now() + budget);
+    }
+    void endDisconnect() { disconnectDeadline = UINT64_MAX; }
     void beginDrain(unsigned milliseconds) {
         const uint64_t limit = io.now() + milliseconds;
         auto previous = drainDeadline.load();
@@ -259,7 +277,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             io.write(0, 0x40000000); // exclusive PCI session; return previous IOC queues to READY
         const auto readyDeadline = io.now() + 5000;
         while ((state = io.read(0)) != UINT32_MAX && (state & mpi2::stateMask) != mpi2::ready) {
-            if (draining() || io.now() >= readyDeadline || (state & mpi2::stateMask) == 0x40000000)
+            if (draining() || deadlineExpired() || io.now() >= readyDeadline || (state & mpi2::stateMask) == 0x40000000)
                 return false;
             io.pause();
         }
@@ -271,7 +289,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         memset(tapeLUN, 0, sizeof(tapeLUN));
         const uint32_t getFacts[] = {0x03000000, 0, 0};
         size_t length = 0;
-        if (mpi2::exchange(io, getFacts, 3, facts, sizeof(facts), length) !=
+        if (mpi2::exchange(io, getFacts, 3, facts, sizeof(facts), length, &disconnectDeadline) !=
                 mpi2::Result::success ||
             length < 0x38 || facts[1] != 2 || !(mpi2::le16(facts + 0x30) & 2) ||
             mpi2::le16(facts + 0x34) < depth || mpi2::le16(facts + 0x18) < 2)
@@ -306,12 +324,12 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         io.pci->ConfigurationWrite16(4, command | 6);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         uint8_t reply[256]{};
-        if (mpi2::exchange(io, initWords, 18, reply, sizeof(reply), length) !=
+        if (mpi2::exchange(io, initWords, 18, reply, sizeof(reply), length, &disconnectDeadline) !=
             mpi2::Result::success)
             return false;
         const auto deadline = io.now() + 5000;
         while ((io.read(0) & mpi2::stateMask) != 0x20000000) {
-            if (draining() || io.now() >= deadline)
+            if (draining() || deadlineExpired() || io.now() >= deadline)
                 return false;
             io.pause();
         }
@@ -328,7 +346,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             io.write(0x34, io.read(0x34) | 8u);
             io.write(0, 0x40000000); // stop references to this session's rings
             const auto deadline = io.now() + 5000;
-            while (io.now() < deadline && io.now() < drainDeadline.load() &&
+            while (io.now() < deadline && !deadlineExpired() &&
                    (io.read(0) & mpi2::stateMask) == 0x20000000)
                 io.pause();
         }
@@ -349,32 +367,35 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         return fenced;
     }
 
-    // The serial worker drains admitted I/O before this call. Each dirty LUN
-    // gets its own synchronous flush within a single controller-wide budget.
-    bool disconnect(unsigned budgetMs = 60000) {
-        if (!opened || !online)
+  private:
+    bool flushLUN(uint8_t lun, uint8_t method) {
+        const uint8_t flush[6] = {0x10};
+        Completion result;
+        return !deadlineExpired() && sequentialLUN(lun, method) &&
+               execute(target, flush, sizeof(flush), 0, 0, 0, 60000, result, lun, method) &&
+               !result.status;
+    }
+    bool flushAndClose(int selected, uint8_t method) {
+        if (!opened || !online || deadlineExpired())
             return false;
-        const uint64_t deadline = io.now() + budgetMs;
-        for (unsigned lun = 0; lun < 256; ++lun) {
-            if (!dirty[lun])
-                continue;
-            const auto now = io.now();
-            if (now >= deadline || now >= drainDeadline.load())
-                return false;
-            const uint8_t flush[6] = {0x10};
-            Completion result;
-            if (!sequentialLUN(uint8_t(lun), lunMethod[lun]) ||
-                !execute(target, flush, sizeof(flush), 0, 0, 0, unsigned(deadline - now),
-                         result, uint8_t(lun), lunMethod[lun]) || result.status)
+        if (selected >= 0 && !flushLUN(uint8_t(selected), method))
+            return false;
+        for (int lun = 0; lun < 256; ++lun) {
+            if (lun != selected && dirty[lun] && !flushLUN(uint8_t(lun), lunMethod[lun]))
                 return false;
         }
-        return shutdown();
+        return !deadlineExpired() && shutdown() && !deadlineExpired();
+    }
+
+  public:
+    bool disconnect(uint8_t selected, uint8_t method) {
+        return disconnectPending() && flushAndClose(selected, method);
     }
 
     // Stop and sleep must fence DMA even if the drive cannot confirm a flush.
     bool finishDrain() {
         if (opened) {
-            const bool clean = disconnect();
+            const bool clean = flushAndClose(-1, 0);
             if (opened)
                 shutdown();
             return clean;
@@ -468,7 +489,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         if (!submit(false, 0, 120000, reply, sizeof(reply)) || mpi2::le16(reply + 14) & 0x7fff)
             return false;
         uint16_t previous = 0xffff;
-        for (unsigned i = 0; i < 256 && !draining(); i++) {
+        for (unsigned i = 0; i < 256 && !draining() && !deadlineExpired(); i++) {
             clearRequest();
             auto p = request();
             p[3] = 4;

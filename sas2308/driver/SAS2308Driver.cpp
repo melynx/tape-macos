@@ -61,6 +61,10 @@ struct SAS2308Driver_IVars {
         std::atomic<bool> cancelled{false};
     } slots[taskSlots];
     unsigned assigned = 0;
+    // The default queue owns the timer and the data-free control completion.
+    IOTimerDispatchSource *disconnectTimer = nullptr;
+    OSAction *timerAction = nullptr, *disconnectCompletion = nullptr;
+    SCSIUserParallelResponse disconnectFailure{};
 };
 
 bool SAS2308Driver::init() {
@@ -279,6 +283,55 @@ kern_return_t IMPL(SAS2308Driver, SetPowerState) {
     }
     return SetPowerState(powerFlags, SUPERDISPATCH);
 }
+bool SAS2308Driver::ArmDisconnectTimer(OSAction *completion, uint64_t identifier, uint64_t target) {
+    auto &v = *ivars;
+    if (IOTimerDispatchSource::Create(v.main, &v.disconnectTimer) ||
+        CreateActionDisconnectTimeout(0, &v.timerAction) ||
+        v.disconnectTimer->SetHandler(v.timerAction) || v.disconnectTimer->SetEnable(true) ||
+        v.disconnectTimer->WakeAtTime(kIOTimerClockMonotonicRaw,
+                                     v.transport.disconnectLimit() * 1000000ULL, 0)) {
+        ReleaseDisconnectTimer();
+        return false;
+    }
+    v.disconnectFailure = {};
+    v.disconnectFailure.version = 1;
+    v.disconnectFailure.fTargetID = target;
+    v.disconnectFailure.fControllerTaskIdentifier = identifier;
+    v.disconnectFailure.fServiceResponse = kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE;
+    v.disconnectFailure.fCompletionStatus = kSCSITaskStatus_DeliveryFailure;
+    v.disconnectCompletion = completion; // retained by the worker until retirement
+    return true;
+}
+
+void SAS2308Driver::ReleaseDisconnectTimer() {
+    auto timer = ivars->disconnectTimer;
+    auto action = ivars->timerAction;
+    ivars->disconnectTimer = nullptr;
+    ivars->timerAction = nullptr;
+    if (timer) {
+        timer->SetEnable(false);
+        // DriverKit uses the source until its asynchronous cancel callout.
+        timer->Cancel(^{
+          if (action)
+              action->release();
+          timer->release();
+        });
+    } else if (action) {
+        action->release();
+    }
+}
+
+void IMPL(SAS2308Driver, DisconnectTimeout) {
+    if (action != ivars->timerAction || !ivars->disconnectCompletion)
+        return;
+    auto completion = ivars->disconnectCompletion;
+    ivars->disconnectCompletion = nullptr;
+    auto &r = ivars->disconnectFailure;
+    ivars->slots[r.fControllerTaskIdentifier - 1].inUse = false;
+    os_log(OS_LOG_DEFAULT, "SAS2308: disconnect deadline expired");
+    ParallelTaskCompletion(completion, r);
+}
+
 kern_return_t IMPL(SAS2308Driver, UserProcessParallelTask) {
     if (!completion || !ivars->main || !ivars->worker)
         return kIOReturnBadArgument;
@@ -288,6 +341,32 @@ kern_return_t IMPL(SAS2308Driver, UserProcessParallelTask) {
     auto slot = &ivars->slots[task.fControllerTaskIdentifier - 1];
     if (slot->inUse)
         return kIOReturnBusy;
+    const uint8_t zeroTail[6]{};
+    const bool valid = task.version == 1 && task.fTargetID == 0 &&
+        (task.fLogicalUnitBytes[0] == 0 || task.fLogicalUnitBytes[0] == 0x40) &&
+        !memcmp(task.fLogicalUnitBytes + 2, zeroTail, sizeof(zeroTail)) &&
+        task.fRequestedTransferCount <= 8 * 1024 * 1024;
+    const auto control = sas::parseControl(task.fCommandDescriptorBlock, task.fCommandSize,
+                                           task.fTransferDirection, task.fRequestedTransferCount);
+    // Snapshot admission in submission order. Earlier tasks get to drain; a task
+    // arriving behind this disconnect must not run later, even if the flush fails.
+    auto &transport = ivars->transport;
+    const bool admitted = valid && ivars->published && !transport.draining() &&
+                          !transport.disconnectPending();
+    const bool disconnect = admitted && control == sas::AdapterControl::disconnect &&
+                            transport.beginDisconnect(task.fTimeoutInMilliSec);
+    if (disconnect && !ArmDisconnectTimer(completion, task.fControllerTaskIdentifier, task.fTargetID)) {
+        transport.endDisconnect();
+        return kIOReturnNoResources;
+    }
+    const uint64_t admittedAt = disconnect ? transport.io.now() : 0;
+    if (disconnect) {
+        unsigned outstanding = 0;
+        for (const auto &entry : ivars->slots)
+            outstanding += entry.inUse;
+        os_log(OS_LOG_DEFAULT, "SAS2308: disconnect admitted lun %u outstanding %u",
+               unsigned(task.fLogicalUnitBytes[1]), outstanding);
+    }
     slot->inUse = true;
     slot->tag = task.fTaskTagIdentifier;
     slot->lun = task.fLogicalUnitBytes[1];
@@ -306,19 +385,16 @@ kern_return_t IMPL(SAS2308Driver, UserProcessParallelTask) {
         r.fCompletionStatus = kSCSITaskStatus_DeliveryFailure;
         ivars->transport.manageIdle();
         ivars->transport.activeTag = task.fTaskTagIdentifier;
-        const uint8_t zeroTail[6]{};
-        if (!slot->cancelled && !ivars->transport.draining() && ivars->published.load() && task.version == 1 &&
-            task.fTargetID == 0 &&
-            (task.fLogicalUnitBytes[0] == 0 || task.fLogicalUnitBytes[0] == 0x40) &&
-            !memcmp(task.fLogicalUnitBytes + 2, zeroTail, sizeof(zeroTail)) &&
-            task.fRequestedTransferCount <= 8 * 1024 * 1024) {
+        if (admitted && !slot->cancelled && !ivars->transport.draining() &&
+            !ivars->transport.deadlineExpired() && ivars->published) {
             auto &core = ivars->transport;
-            const auto control = sas::parseControl(task.fCommandDescriptorBlock, task.fCommandSize,
-                                                   task.fTransferDirection, task.fRequestedTransferCount);
             if (control != sas::AdapterControl::none) {
                 bool ok;
                 if (control == sas::AdapterControl::disconnect) {
-                    ok = ivars->disconnected.load() || core.disconnect();
+                    const auto queuedMs = core.io.now() - admittedAt;
+                    ok = disconnect && core.disconnect(task.fLogicalUnitBytes[1], task.fLogicalUnitBytes[0]);
+                    os_log(OS_LOG_DEFAULT, "SAS2308: disconnect lun %u queued ms %llu total ms %llu clean %d",
+                           unsigned(task.fLogicalUnitBytes[1]), queuedMs, core.io.now() - admittedAt, ok);
                     if (ok)
                         ivars->disconnected = true;
                 } else {
@@ -370,8 +446,17 @@ kern_return_t IMPL(SAS2308Driver, UserProcessParallelTask) {
             }
         }
         ivars->main->DispatchAsync(^{
-          slot->inUse = false;
-          ParallelTaskCompletion(completion, r);
+          bool deliver = true;
+          if (disconnect) {
+              deliver = ivars->disconnectCompletion != nullptr;
+              ivars->disconnectCompletion = nullptr;
+              ReleaseDisconnectTimer();
+              ivars->transport.endDisconnect();
+          }
+          if (deliver) {
+              slot->inUse = false;
+              ParallelTaskCompletion(completion, r);
+          }
           completion->release();
           release();
         });
@@ -439,7 +524,7 @@ kern_return_t SAS2308Driver::Manage(uint64_t target, uint64_t lun, uint64_t tag,
     *response = kSCSIServiceResponse_FUNCTION_REJECTED;
     auto &core = ivars->transport;
     if (target || lun > 255 || ivars->stopping || ivars->asleep || ivars->disconnected ||
-        !ivars->published || core.draining())
+        !ivars->published || core.draining() || core.disconnectPending())
         return kIOReturnSuccess;
     const auto action = static_cast<sas::TaskAction>(operation);
     if (!core.management.enqueue(action, uint8_t(lun), tag))

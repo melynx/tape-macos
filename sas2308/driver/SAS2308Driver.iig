@@ -2,16 +2,21 @@
 #ifndef SAS2308Driver_h
 #define SAS2308Driver_h
 #include <DriverKit/IOInterruptDispatchSource.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
 #include <SCSIControllerDriverKit/IOUserSCSIParallelInterfaceController.iig>
 struct SAS2308Driver_IVars;
 class SAS2308Driver : public IOUserSCSIParallelInterfaceController {
     SAS2308Driver_IVars *ivars;
     void SetupInterrupt() LOCALONLY;
+    bool ArmDisconnectTimer(OSAction *completion, uint64_t identifier, uint64_t target) LOCALONLY;
+    void ReleaseDisconnectTimer() LOCALONLY;
     kern_return_t OpenController() LOCALONLY;
     kern_return_t Manage(uint64_t target, uint64_t lun, uint64_t tag, uint8_t operation,
                          uint32_t *response) LOCALONLY;
 
   public:
+    virtual void DisconnectTimeout(OSAction *action, uint64_t time)
+        TYPE(IOTimerDispatchSource::TimerOccurred);
     virtual void Interrupt(OSAction *action, uint64_t count, uint64_t time)
         TYPE(IOInterruptDispatchSource::InterruptOccurred);
     virtual bool init() override;

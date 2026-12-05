@@ -7,7 +7,7 @@ PCIe enclosure and a directly attached LTO‑6 drive.
 
 | Adapter | Tested drive | Tape operations |
 | --- | --- | --- |
-| LSI SAS 9207-4i4e (SAS2308), builds 6 and 8 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning and verified single-record append |
+| LSI SAS 9207-4i4e (SAS2308), builds 6, 8 and 16 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning, verified single-record append and safe-disconnect under load |
 | QLogic QLE2560, version 0.19.0 | HP Ultrium 6-SCSI, firmware 25LS, 8 Gb Fibre Channel | Variable-block streaming reads and writes, filemarks, positioning, tape health and diagnostics |
 
 The SAS driver matches PCI `1000:0087`, subsystem `1000:3030`. The FC driver matches
@@ -33,6 +33,22 @@ Its source and readback SHA‑256 was
 `d7c3e19c5754ee97e201f63e053b1011cd3cec96b2e2d557ce6377dc28afe5f1`.
 Separate build 8 hardware checks covered interrupts, filemark spacing, software
 reconnect and recovery after a timed-out seek.
+
+## SAS2308 build 16 safe-disconnect
+
+Build 16 flushes the selected tape LUN first, even when the driver has recorded no writes
+to it. The disconnect deadline starts when the driver accepts the request and includes time
+spent waiting for earlier I/O. On the M4 Pro, the IBM HH LTO Gen 6 produced these results
+with the scratch LTO‑5 cartridge on LUN 0.
+
+| Hardware test | Result |
+| --- | --- |
+| Disconnect with no outstanding I/O | The driver reported a clean disconnect in 3 ms. Software reconnect succeeded. |
+| Disconnect with 12 writes outstanding | The driver spent 182 ms waiting in the queue and completed the disconnect in 6.070 s total. The drive acknowledged all twelve 4 MiB records. |
+| Readback after software reconnect | All 48 MiB matched byte for byte, in order, at logical objects 159489 through 159500. |
+| 30 ms disconnect timeout with 12 reads outstanding | The caller received a timeout after 30 ms. The drive remained ready, and the test restored partition 0 to end of data at object 159501. |
+
+The cable stayed connected throughout the build 16 tests. [Hardware test instructions](sas2308/README.md#tape-tools-and-hardware-tests)
 
 ## Build and use the unified CLI
 

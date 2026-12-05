@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <stdint.h>
+#include <atomic>
 #include <stddef.h>
 
 namespace mpi2 {
@@ -13,7 +14,7 @@ enum class Result { success, unavailable, busy, timeout, badReply };
 // Use a single deadline for the whole transaction, including an oversized reply.
 template <class IO>
 Result exchange(IO &io, const uint32_t *request, unsigned words, uint8_t *reply, size_t capacity,
-                size_t &received) {
+                size_t &received, const std::atomic<uint64_t> *disconnectDeadline = nullptr) {
     received = 0;
     if (!words || words > 255 || capacity < 4)
         return Result::badReply;
@@ -24,7 +25,7 @@ Result exchange(IO &io, const uint32_t *request, unsigned words, uint8_t *reply,
         return Result::busy;
     const uint64_t deadline = io.now() + 5000;
     auto wait = [&](uint32_t bit, bool set) {
-        while (io.now() < deadline) {
+        while (io.now() < deadline && (!disconnectDeadline || io.now() < disconnectDeadline->load())) {
             auto status = io.read(interruptStatus);
             if (status == UINT32_MAX)
                 return Result::unavailable;

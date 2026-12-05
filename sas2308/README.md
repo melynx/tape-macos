@@ -59,6 +59,25 @@ python3 scripts/test-reconnect.py --object OBJECT reference.bin
 python3 scripts/test-reconnect.py --append reference.bin
 ```
 
+To test disconnect under load, use a scratch cartridge in variable-block mode.
+Run the following from the `sas2308` directory, using the numeric ID from
+`tape list` and the logical object from `tape position` after `tape eod`.
+
+```sh
+make build/disconnect-load
+build/disconnect-load --scratch DEVICE_ID EXPECTED_EOD_OBJECT
+```
+
+The test checks the partition and EOD before submitting twelve random 4 MiB
+records and a disconnect on one exclusive session. It records acknowledgements,
+checks that ordinary I/O fails while offline, reconnects in software and compares
+each record byte for byte. It leaves the tape at EOD without adding a filemark.
+
+After this test, `build/disconnect-load --read-timeout DEVICE_ID NEW_EOD_OBJECT`
+queues reads of the same twelve records ahead of a disconnect with a 30 ms
+timeout. It records the control completion time separately from the data
+callbacks, checks drive readiness and returns to the same EOD.
+
 ## Read a tape
 
 The CLI discovers sequential-access devices under SAS2308Driver. Reading and
@@ -92,12 +111,20 @@ controller and rediscover the tape drive at its original SAS address. The
 control endpoint stays visible in `list` while offline. Ordinary tape commands
 resume after reconnect. Neither command positions the tape.
 
-## Shutdown and recovery in build 7
+## Shutdown and recovery
 
-Sleep and stop close admission, give active commands and dirty-LUN flushes a
-shared ten-second deadline, then fence controller DMA. A software disconnect
-has a 60-second flush budget. A flush failure is reported on explicit disconnect
-and logged during forced shutdown.
+Software disconnect starts a single deadline when the
+driver admits the request. Previously admitted I/O, synchronous flushes and the
+PCI shutdown share 60 seconds, or the caller's timeout if shorter. The driver
+rejects later I/O while the disconnect is pending. It flushes the selected tape
+LUN even if this driver instance saw no writes, and flushes every other dirty
+LUN once. The selected LUN is flushed first. A failed flush or expired deadline
+makes the disconnect fail. Build 16 times out the control independently. An
+already-issued SCSI command keeps its DMA mapping until completion or its normal
+error recovery. A flush that finishes after the deadline cannot close the adapter.
+
+Sleep and stop use their own ten-second deadline. The driver logs flush
+failures and fences controller DMA during forced shutdown.
 
 A timed-out SCSI I/O first gets an MPI2 abort when the IOC has a high-priority
 credit. Both the management response and original completion must retire before

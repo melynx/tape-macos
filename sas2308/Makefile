@@ -24,3 +24,6 @@ test: build/handshake-test build/transport-test
 
 extension:
 	$(XCODE) -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+
+build/disconnect-load: tests/disconnect-load.cpp tools/sas-tape.cpp tools/Sense.hpp driver/TapeCommands.hpp ../tools/Tape.hpp | build
+	$(CXX) $(CXXFLAGS) $< -framework IOKit -framework CoreFoundation -o $@
