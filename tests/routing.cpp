@@ -30,8 +30,8 @@ static int capture(int argc, char **argv, io_service_t service, Adapter route) {
 int sas_tape::run(int n, char **args, io_service_t service) {
     return capture(n, args, service, Adapter::sas2308);
 }
-int qle_tape::run(int n, char **args, io_service_t service) {
-    return capture(n, args, service, Adapter::qle2560);
+int scsi_tape::run(int n, char **args, io_service_t service, Adapter route) {
+    return capture(n, args, service, route);
 }
 static int invoke(std::initializer_list<const char *> words) {
     endpoint = 0;
@@ -59,12 +59,13 @@ int main() {
     assert(invoke({"--device", "0", "write"}) == 2 && !endpoint);
     assert(invoke({"--device", "25", "--device", "57", "write"}) == 2 && !endpoint);
     assert(invoke({"--device", "0x19", "read"}) == 73 && endpoint == 91 && adapter == Adapter::sas2308);
-    assert(forwarded == std::vector<std::string>{"read-file"});
+    assert(forwarded == std::vector<std::string>{"read"});
     assert(invoke({"--block-size", "4096", "--device", "57", "write"}) == 73 && endpoint == 92);
     assert((forwarded == std::vector<std::string>{"--block-size", "4096", "write"}));
     fixture = {sas};
     assert(invoke({"safe-disconnect"}) == 73 && endpoint == 91 && releases == 1);
-    assert(invoke({"--timeout-ms", "5000", "read"}) == 2 && !endpoint);
+    assert(invoke({"--timeout-ms", "5000", "read"}) == 73 && endpoint == 91);
+    assert(invoke({"--block-size", "8388608", "write"}) == 73 && adapter == Adapter::sas2308);
     discoveryError = kIOReturnNotReady;
     assert(invoke({"append-record", "test.bin"}) == 1 && !endpoint && releases == 1);
 }

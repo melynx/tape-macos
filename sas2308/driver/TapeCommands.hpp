@@ -31,9 +31,18 @@ inline bool allowedTapeCommand(const uint8_t *cdb, unsigned length, unsigned dir
         const unsigned units = (unsigned(cdb[2]) << 16) | (unsigned(cdb[3]) << 8) | cdb[4];
         return units == (cdb[1] ? 1 : count);
     }
-    if (cdb[0] == 0x10) // Synchronous zero-filemark flush only.
-        return length == 6 && !direction && !count && !cdb[1] && !cdb[2] &&
-               !cdb[3] && !cdb[4] && !cdb[5];
+    if (cdb[0] == 0x10) // Synchronous WRITE FILEMARKS(6), including count zero to flush.
+        return length == 6 && !direction && !count && !cdb[1] && !cdb[5];
+    if (cdb[0] == 0x15) { // MODE SELECT(6) with one short block descriptor.
+        const uint8_t select[] = {0x15, 0x10, 0, 0, 12, 0};
+        return length == sizeof(select) && direction == 1 && count == 12 &&
+               !memcmp(cdb, select, sizeof(select));
+    }
+    if (cdb[0] == 0x1b) { // Synchronous UNLOAD.
+        const uint8_t unload[] = {0x1b, 0, 0, 0, 0, 0};
+        return length == sizeof(unload) && !direction && !count &&
+               !memcmp(cdb, unload, sizeof(unload));
+    }
     if (count ? direction != 2 : direction != 0 && direction != 2)
         return false;
     unsigned expected;

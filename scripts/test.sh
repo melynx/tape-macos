@@ -11,7 +11,7 @@ for name in mailbox firmware fcp requests tape_diagnostics shutdown; do
 done
 python3 tests/full_cartridge_test.py
 python3 tests/stream_cartridge_test.py
-clang++ -std=c++17 -Wall -Wextra -Werror tools/qle-tape.cpp \
+clang++ -std=c++17 -Wall -Wextra -Werror tools/qle-tape.cpp tools/scsi-tape.cpp \
     -framework IOKit -framework CoreFoundation -o build/qle-tape
 build/qle-tape --help >/dev/null 2>&1
 if build/qle-tape --block-size 0 write >/dev/null 2>&1; then

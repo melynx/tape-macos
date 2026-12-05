@@ -7,7 +7,7 @@ PCIe enclosure and a directly attached LTO‑6 drive.
 
 | Adapter | Tested drive | Tape operations |
 | --- | --- | --- |
-| LSI SAS 9207-4i4e (SAS2308), build 5 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, positioning, single-record append at end of data with byte-for-byte verification |
+| LSI SAS 9207-4i4e (SAS2308), build 6 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning and verified single-record append |
 | QLogic QLE2560, version 0.19.0 | HP Ultrium 6-SCSI, firmware 25LS, 8 Gb Fibre Channel | Variable-block streaming reads and writes, filemarks, positioning, tape health and diagnostics |
 
 The SAS driver matches PCI `1000:0087`, subsystem `1000:3030`. The FC driver matches
@@ -39,14 +39,26 @@ For a software cycle, run `build/tape safe-disconnect` and wait for success, the
 
 ### Writing to scratch media
 
-- **SAS2308** — `build/tape append-record FILE` appends one record at end of data,
-  flushes it, locates its saved logical object and compares the readback with the input
-  file. It leaves the tape after that record. The hardware reconnect test can verify
-  the same record again after a software cycle. [SAS2308 commands and tests](sas2308/README.md)
-- **QLE2560** — `build/tape write` streams stdin at the current tape position and writes
-  a terminating filemark on success. Position the tape explicitly before writing because
-  a write can replace existing data. For archive and restore examples, see the
-  [QLE2560 tape guide](docs/tape-usage.md).
+On either adapter, `tape write` streams stdin at the current position and ends the file
+with one synchronous filemark. Writing before end of data can replace later files.
+To append a file and read it back, run:
+
+```sh
+tape eod
+tape position              # Save partition and object before writing.
+tape write < archive.tar
+tape seek OBJECT           # Use the object printed above.
+tape read > restored.tar
+shasum -a 256 archive.tar restored.tar
+```
+
+`filemark N` writes N marks, `flush` writes zero marks to commit buffered data, and
+`fsf`, `bsf`, `fsr` and `bsr` space by files or records. Use `limits` to inspect
+the drive's record size range. Streaming defaults to 8 MiB records and accepts a
+short final record. `--block-size BYTES` overrides the default.
+
+The SAS-only `append-record FILE` command appends and verifies one record. It is
+intended for individual record tests. [SAS2308 commands and tests](sas2308/README.md)
 
 Unexpected removal during writing can leave an incomplete backup. Neither driver
 automatically replays a failed write. Verify the data after recovery.

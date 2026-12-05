@@ -17,13 +17,15 @@
 	<key>CFBundlePackageType</key>
 	<string>DEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>6</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>SAS2308Driver</key>
 		<dict>
+			<key>SAS2308StreamingVersion</key>
+			<integer>1</integer>
 			<key>SAS2308CoordinatedDisconnect</key>
 			<true/>
 			<key>IOClass</key>

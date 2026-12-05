@@ -9,8 +9,8 @@ device at attach. Power up the drive before attaching the controller.
 The extension uses MPI2 IOC Facts and IOC Init, polled request and reply rings,
 Port Enable, SAS Device Page 0 and SCSI INQUIRY. macOS receives a tape target
 with one outstanding request. The SCSI transport supports reads, positioning,
-single-record WRITE(6), and a synchronous zero-filemark flush. Erase, format,
-mode changes, nonzero filemarks and firmware download are rejected.
+streaming WRITE(6), synchronous WRITE FILEMARKS(6), EOD spacing, unload,
+and MODE SELECT(6) for block mode. Each write transfers one tape record.
 
 ## Build and test
 
@@ -30,6 +30,11 @@ extension and approve it in macOS. Check attachment with `build/sas-tape list`.
 
 The [combined tape CLI](../README.md) detects drives on either SAS2308 or QLE2560.
 Run `tape list` with the installed tool to see each drive and its adapter.
+With build 6 attached, use the unified `tape write` to stream a file and write
+its terminating filemark. `tape eod` positions for append. `tape position`
+reports the logical object needed for readback with `tape seek OBJECT` and
+`tape read`. The unified tool also supports spacing, flush, limits, inquiry,
+TapeAlert and log pages.
 
 The CLI source lives in `tools/sas-tape.cpp`. Build it with
 `make build/sas-tape` and run `build/sas-tape --help` from this directory.

@@ -243,7 +243,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         memcpy(p + 0x40, cdb, length);
         sge(p + 0x60, count, count ? addr : UINT64_MAX, writing);
         uint8_t reply[256]{};
-        if (cdb[0] == 0x0a)
+        if (cdb[0] == 0x0a || (cdb[0] == 0x10 && (cdb[2] || cdb[3] || cdb[4])))
             pendingWrites = true; // A failed write may have reached the drive.
         if (!submit(true, handle, timeout, reply, sizeof(reply)))
             return false;

@@ -237,7 +237,17 @@ int main() {
         assert(allowedTapeCommand(cdb, 6, 1, 64));
         cdb[0] = 0x10;
         cdb[1] = 0;
-        assert(!allowedTapeCommand(cdb, 6, 0, 0)); // A real filemark would modify the tape.
+        assert(core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
+        assert(!allowedTapeCommand(cdb, 6, 1, 1));
+        cdb[1] = 1;
+        assert(!allowedTapeCommand(cdb, 6, 0, 0)); // IMMED would acknowledge before flush.
+        cdb[1] = 0;
+        const uint8_t select[] = {0x15, 0x10, 0, 0, 12, 0};
+        assert(allowedTapeCommand(select, 6, 1, 12));
+        assert(!allowedTapeCommand(select, 6, 2, 12));
+        assert(!allowedTapeCommand(select, 6, 1, 11));
+        const uint8_t unload[] = {0x1b, 0, 0, 0, 0, 0};
+        assert(allowedTapeCommand(unload, 6, 0, 0));
         cdb[4] = 0;
         assert(core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
         auto before = pci.opcodes.size();
@@ -268,7 +278,7 @@ int main() {
         assert(sas::parseControl(control, 16, 0, 0) == sas::AdapterControl::none);
         assert(!allowedTapeCommand(control, 16, 0, 0));
         auto accepted = pci.opcodes.size();
-        for (auto op : {0x0a, 0x19, 0x04, 0x15, 0x1b, 0x8a, 0x80, 0xb5, 0xff}) {
+        for (auto op : {0x0a, 0x19, 0x04, 0x15, 0x8a, 0x80, 0xb5, 0xff}) {
             cdb[0] = op;
             assert(!core.execute(core.target, cdb, 6, 0, 0, 0, 5, result));
         }

@@ -16,14 +16,17 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--scratch", action="store_true", required=True)
 parser.add_argument("--gib", type=int, default=8)
-parser.add_argument("--tool", type=Path, default=Path("build/qle-tape"))
+parser.add_argument("--tool", type=Path, default=Path("build/tape"))
+parser.add_argument("--device", help="registry ID from tape list")
 parser.add_argument("--evidence", type=Path, required=True)
 args = parser.parse_args()
 if not 1 <= args.gib <= 64:
     parser.error("--gib must be 1..64")
 args.evidence.mkdir(parents=True, exist_ok=True)
-tool = str(args.tool.resolve())
-report = {"bytes": args.gib * 1024**3, "block_bytes": 1024**2, "verified": False}
+tool = [str(args.tool.resolve())]
+if args.device:
+    tool.extend(["--device", args.device])
+report = {"bytes": args.gib * 1024**3, "block_bytes": 8 * 1024**2, "verified": False}
 report_path = args.evidence / "benchmark.json"
 
 
@@ -33,7 +36,7 @@ def save():
 
 def command(*command_args):
     result = subprocess.run(
-        [tool, *command_args], capture_output=True, text=True, timeout=1800
+        [*tool, *command_args], capture_output=True, text=True, timeout=1800
     )
     with (args.evidence / "commands.log").open("a") as log:
         log.write(
@@ -59,14 +62,14 @@ try:
     start = time.monotonic()
     with (args.evidence / "write.log").open("w") as log:
         process = subprocess.Popen(
-            [tool, "--block-size", "1048576", "write"],
+            [*tool, "--block-size", str(report["block_bytes"]), "write"],
             stdin=subprocess.PIPE,
             stdout=log,
             stderr=log,
         )
         try:
-            for _ in range(args.gib * 1024):
-                chunk = os.urandom(1024**2)
+            for _ in range(report["bytes"] // report["block_bytes"]):
+                chunk = os.urandom(report["block_bytes"])
                 source.update(chunk)
                 process.stdin.write(chunk)
             process.stdin.close()
@@ -86,7 +89,7 @@ try:
     received = 0
     start = time.monotonic()
     with (args.evidence / "read.log").open("w") as log:
-        process = subprocess.Popen([tool, "read"], stdout=subprocess.PIPE, stderr=log)
+        process = subprocess.Popen([*tool, "read"], stdout=subprocess.PIPE, stderr=log)
         try:
             while True:
                 chunk = process.stdout.read(1024**2)
@@ -102,6 +105,8 @@ try:
                 process.wait(timeout=30)
             raise
     report["read_seconds"] = time.monotonic() - start
+    report["write_MiB_s"] = report["bytes"] / 1024**2 / report["write_seconds"]
+    report["read_MiB_s"] = received / 1024**2 / report["read_seconds"]
     report["received_bytes"] = received
     report["restored_sha256"] = restored.hexdigest()
     report["verified"] = (

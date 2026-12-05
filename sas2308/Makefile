@@ -9,8 +9,8 @@ all: build/sas-tape extension
 build:
 	mkdir -p build
 
-build/sas-tape: tools/sas-tape.cpp tools/Sense.hpp driver/TapeCommands.hpp | build
-	$(CXX) $(CXXFLAGS) $< -framework IOKit -framework CoreFoundation -o $@
+build/sas-tape: tools/sas-tape.cpp ../tools/scsi-tape.cpp ../tools/Tape.hpp $(wildcard ../protocol/*.hpp) tools/Sense.hpp driver/TapeCommands.hpp | build
+	$(CXX) $(CXXFLAGS) $< ../tools/scsi-tape.cpp -framework IOKit -framework CoreFoundation -o $@
 
 build/handshake-test: tests/handshake.cpp driver/MPI2.hpp | build
 	$(CXX) $(TESTFLAGS) $< -o $@

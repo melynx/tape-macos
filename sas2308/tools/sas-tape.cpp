@@ -5,6 +5,7 @@
 #include <IOKit/scsi/SCSITaskLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include "Sense.hpp"
+#include "../../tools/Tape.hpp"
 #include "../driver/TapeCommands.hpp"
 #include <charconv>
 #include <algorithm>
@@ -465,6 +466,13 @@ int run(int argc, char **argv, io_service_t endpoint) {
 
 #ifndef TAPE_UNIFIED
 int main(int argc, char **argv) {
-    return sas_tape::run(argc, argv, IO_OBJECT_NULL);
+    const std::string command = argc > 1 ? argv[1] : "";
+    if (command == "list" || command == "status" || command == "read-file" ||
+        command == "read-record" || command == "append-record" || command == "safe-disconnect" ||
+        command == "reconnect")
+        return sas_tape::run(argc, argv, IO_OBJECT_NULL);
+    if (command == "--help")
+        puts("SAS2308 also supports read-file, read-record, append-record, safe-disconnect and reconnect.");
+    return scsi_tape::run(argc, argv, IO_OBJECT_NULL, Adapter::sas2308);
 }
 #endif

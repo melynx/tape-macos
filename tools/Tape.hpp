@@ -19,6 +19,6 @@ int tapeCLI(int argc, char **argv);
 namespace sas_tape {
 int run(int argc, char **argv, io_service_t endpoint);
 }
-namespace qle_tape {
-int run(int argc, char **argv, io_service_t endpoint);
+namespace scsi_tape {
+int run(int argc, char **argv, io_service_t endpoint, Adapter adapter);
 }
