@@ -8,16 +8,20 @@
 // model reads the request bytes and device addresses produced by the driver.
 struct PCI {
     uint16_t command = 0;
-    uint32_t state = mpi2::ready, low = 0;
+    uint32_t state = mpi2::ready, low = 0, interruptMask = 0;
     uint64_t ms = 0, base = 0x101000000, requests = 0, post = 0, freeQ = 0;
     uint64_t addressOnBus = 0x5000000000001234;
-    bool flushFails = false;
+    bool flushFails = false, highPriority = false, holdIO = false, targetLost = false;
+    bool completeOriginal = true, originalFirst = false;
+    uint8_t tmResponse = 0;
+    unsigned fwPost = 0;
+    std::vector<uint8_t> managementOps;
     uint8_t *ram = nullptr;
     unsigned hostPost = 0, hostFree = 31, fwFree = 0, phase = 0, words = 0, half = 0, reqBytes = 0;
     bool badAddress = false, stopReply = false, closed = false;
     std::vector<uint32_t> message;
     std::vector<uint16_t> response;
-    std::vector<uint8_t> opcodes;
+    std::vector<uint8_t> opcodes, commandLUNs;
     void ConfigurationRead16(unsigned, uint16_t *v) {
         *v = command;
     }
@@ -48,13 +52,14 @@ struct PCI {
             bytes[0x18] = 16;
             bytes[0x24] = 32;
             bytes[0x30] = 2;
+            bytes[0x32] = highPriority;
             bytes[0x34] = 64;
             bytes[0x36] = 16;
         } else {
             assert(p[3] == 2 && words == 18 && p[0] == 4);
             reqBytes = mpi2::le16(p + 26) * 4;
             assert(reqBytes == 128);
-            fwFree = 0;
+            fwFree = fwPost = 0;
             requests = get64(p + 40);
             post = get64(p + 48);
             freeQ = get64(p + 56);
@@ -66,6 +71,8 @@ struct PCI {
         phase = 3;
     }
     uint32_t read(unsigned reg) {
+        if (reg == 0x34)
+            return interruptMask;
         if (reg == 0x30)
             return phase == 1 || phase == 3 || phase == 4;
         if (reg != 0)
@@ -73,18 +80,39 @@ struct PCI {
         return state | ((phase > 0 && phase < 4) ? mpi2::active : 0) |
                (phase == 3 ? response.at(half) : 0);
     }
+    void postReply(uint64_t descriptor) {
+        sas::put64(ptr(post + fwPost * 8, 8), descriptor);
+        fwPost = (fwPost + 1) % 32;
+    }
     void submit(uint32_t high) {
         if (stopReply)
             return;
         assert(command & 4);
-        auto p = ptr(requests + reqBytes, reqBytes);
-        assert(low >> 16 == 1);
+        const auto smid = low >> 16;
+        assert(smid == 1 || smid == 2);
+        auto p = ptr(requests + smid * reqBytes, reqBytes);
         auto address = sas::get32(ptr(freeQ + fwFree * 4, 4));
         uint64_t desc = uint64_t(address) << 32 | 0x10001;
         auto r = ptr((base & 0xffffffff00000000ull) | address, 64);
         memset(r, 0, 64);
         r[2] = 12;
         r[3] = p[3];
+        if (smid == 2) {
+            assert(highPriority && !high && (low & 0xff) == 6 && p[3] == 1);
+            assert(mpi2::le16(p) == 0x45 && mpi2::le16(p + 0x30) == (p[5] == 1));
+            managementOps.push_back(p[5]);
+            r[2] = 7;
+            r[4] = tmResponse;
+            r[5] = p[5];
+            sas::put16(r, 0x45);
+            fwFree = (fwFree + 1) % 32;
+            if (holdIO && completeOriginal && originalFirst)
+                postReply(0x10000);
+            postReply(uint64_t(address) << 32 | 0x20001);
+            if (holdIO && completeOriginal && !originalFirst)
+                postReply(0x10000);
+            return;
+        }
         if (p[3] == 4) {
             assert((low & 0xff) == 8 && p[6] == 0x12 && p[0x17] == 15);
             assert(p[31] == 0xd3); // a terminal simple element, including for the header request
@@ -103,7 +131,10 @@ struct PCI {
         } else if (!p[3]) {
             assert(high >> 16 == 0x45 && (low & 0xff) == 0 && mpi2::le16(p) == 0x45 &&
                    p[0x14] == 24);
+            if (holdIO)
+                return;
             opcodes.push_back(p[64]);
+            commandLUNs.push_back(p[0x35]);
             sas::put16(r, 0x45);
             const auto n = sas::get32(p + 28);
             if (p[64] == 0x0a) {
@@ -115,9 +146,11 @@ struct PCI {
                 assert(sas::get32(p + 60) == (n ? 0x02000000u : 0));
                 assert(sas::get32(p + 96) == (0xd3000000u | n));
             }
-            if (p[64] == 0x12) {
+            if (targetLost) {
+                r[14] = 0x43;
+            } else if (p[64] == 0x12) {
                 assert(n == 96);
-                ptr(get64(p + 100), n)[0] = 1;
+                ptr(get64(p + 100), n)[0] = p[0x35] == 2 ? 8 : 1;
                 sas::put32(r + 20, 36);
                 r[14] = 0x45;
             } else if (p[64] == 8) {
@@ -138,9 +171,11 @@ struct PCI {
             fwFree = (fwFree + 1) % 32;
         if (badAddress)
             desc = 0xbadbad0000010001ull;
-        sas::put64(ptr(post + hostPost * 8, 8), desc);
+        postReply(desc);
     }
     void write(unsigned reg, uint32_t value) {
+        if (reg == 0x34)
+            interruptMask = value;
         if (reg == 0) {
             if (value == 0x40000000 && !phase) {
                 state = mpi2::ready;
@@ -201,6 +236,7 @@ struct Registers {
     uint64_t now() {
         return pci->ms;
     }
+    void pauseForReply() { pause(); }
     void pause() {
         ++pci->ms;
     }
@@ -211,7 +247,71 @@ struct Registers {
         pci->write(reg, v);
     }
 };
+static void managementTest() {
+    using sas::TaskAction;
+    PCI pci;
+    pci.highPriority = true;
+    sas::Transport<Registers, Buffer, void> core;
+    core.opened = true;
+    core.io.pci = &pci;
+    assert(core.initialize(true) && !(pci.interruptMask & 8) && core.discover());
+    for (auto op : {TaskAction::resetTarget, TaskAction::resetLUN, TaskAction::abortSet,
+                    TaskAction::clearSet, TaskAction::clearACA}) {
+        assert(core.management.enqueue(op, 0, 0));
+        core.manageIdle();
+        assert(core.management.collect());
+        assert(pci.managementOps.back() == unsigned(op));
+    }
+    pci.tmResponse = 5;
+    assert(core.management.enqueue(TaskAction::clearACA, 0, 0));
+    core.manageIdle();
+    assert(!core.management.collect());
+    pci.tmResponse = 8;
+    sas::Completion result;
+    uint8_t tur[6]{};
+    pci.holdIO = true;
+    for (auto first : {true, false}) {
+        pci.originalFirst = first;
+        const auto before = pci.managementOps.size();
+        assert(!core.execute(core.target, tur, 6, 0, 0, 0, 10, result));
+        assert(core.opened && pci.managementOps.size() == before + 1 && pci.managementOps.back() == 1);
+    }
+    core.activeTag = 41;
+    assert(core.management.enqueue(TaskAction::abortTask, 0, 41));
+    assert(core.execute(core.target, tur, 6, 0, 0, 0, 10, result));
+    assert(core.management.collect() && core.opened);
+    // A management ack alone never releases an original I/O buffer.
+    pci.completeOriginal = false;
+    assert(!core.execute(core.target, tur, 6, 0, 0, 0, 10, result) && pci.closed);
+    assert(core.management.enqueue(TaskAction::resetTarget, 0, 0));
+    assert(!core.management.collect() && !core.management.claim());
+    assert(core.management.enqueue(TaskAction::resetTarget, 0, 0) && core.management.claim());
+    assert(!core.management.collect() && !core.management.enqueue(TaskAction::resetTarget, 0, 0));
+    core.management.finish(true);
+    assert(core.management.enqueue(TaskAction::resetTarget, 0, 0));
+}
+
+static void drainTimeoutTest() {
+    PCI pci;
+    sas::Transport<Registers, Buffer, void> core;
+    core.opened = true;
+    core.io.pci = &pci;
+    assert(core.initialize() && core.discover());
+    sas::Completion result;
+    const uint8_t write[6] = {0x0a, 0, 0, 0, 64};
+    pci.ram[8192] = 0x5a;
+    assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result));
+    pci.stopReply = true;
+    core.beginDrain(20);
+    core.beginDrain(8);
+    const auto before = pci.ms;
+    assert(!core.finishDrain() && pci.closed && pci.ms - before <= 8);
+    assert(!core.finishDrain()); // outstanding buffer was never confirmed
+}
+
 int main() {
+    managementTest();
+    drainTimeoutTest();
     for (bool malformed : {false, true}) {
         PCI pci;
         sas::Transport<Registers, Buffer, void> core;
@@ -260,16 +360,26 @@ int main() {
         assert(!core.discover());
         --pci.addressOnBus;
         assert(core.discover());
+        assert(core.sequentialLUN(1, 0x40) && !core.sequentialLUN(2, 0));
         const uint8_t write[6] = {0x0a, 0, 0, 0, 64};
         pci.ram[8192] = 0x5a;
         assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result));
+        assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result, 1, 0x40));
         pci.flushFails = true;
         assert(!core.disconnect() && core.opened && pci.opcodes.back() == 0x10);
         pci.flushFails = false;
         assert(core.disconnect() && !core.opened && pci.opcodes.back() == 0x10);
+        assert(pci.commandLUNs[pci.commandLUNs.size() - 2] == 0 && pci.commandLUNs.back() == 1);
         pci.closed = false;
         core.opened = true;
         assert(core.initialize() && core.discover());
+        pci.targetLost = true;
+        assert(!core.execute(core.target, cdb, 6, 0, 0, 0, 5, result) && core.target == 0);
+        pci.targetLost = false;
+        ++pci.addressOnBus;
+        assert(!core.discover());
+        --pci.addressOnBus;
+        assert(core.discover() && core.target == 0x45);
         uint8_t control[16];
         sas::controlCDB(control, sas::AdapterControl::reconnect);
         assert(sas::parseControl(control, 16, 0, 0) == sas::AdapterControl::reconnect);
@@ -277,6 +387,14 @@ int main() {
         control[15] = 7;
         assert(sas::parseControl(control, 16, 0, 0) == sas::AdapterControl::none);
         assert(!allowedTapeCommand(control, 16, 0, 0));
+        pci.ram[8192] = 0x5a;
+        assert(core.execute(core.target, write, 6, 1, pci.base + 8192, 64, 5, result));
+        core.beginDrain(10);
+        assert(core.draining() && core.finishDrain() && pci.closed && pci.opcodes.back() == 0x10);
+        core.resume();
+        pci.closed = false;
+        core.opened = true;
+        assert(core.initialize() && core.discover());
         auto accepted = pci.opcodes.size();
         for (auto op : {0x0a, 0x19, 0x04, 0x15, 0x8a, 0x80, 0xb5, 0xff}) {
             cdb[0] = op;

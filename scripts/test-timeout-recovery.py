@@ -14,7 +14,8 @@ import time
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--scratch", action="store_true", required=True)
-p.add_argument("--tool", type=Path, default=Path("build/qle-tape"))
+p.add_argument("--tool", type=Path, default=Path("build/tape"))
+p.add_argument("--device", help="registry ID from tape list")
 p.add_argument("--object", type=int, required=True)
 p.add_argument("--sha256", required=True)
 p.add_argument("--bytes", type=int, required=True)
@@ -29,7 +30,9 @@ a = p.parse_args()
 if a.object < 0 or a.bytes < 0 or len(a.sha256) != 64:
     p.error("Provide a valid nonnegative object/size and SHA-256")
 a.evidence.mkdir(parents=True, exist_ok=True)
-tool = str(a.tool.resolve())
+tool = [str(a.tool.resolve())]
+if a.device:
+    tool.extend(["--device", a.device])
 events = []
 
 
@@ -40,7 +43,7 @@ def save():
 def run(args, timeout=1900, binary=False):
     start = time.monotonic()
     try:
-        r = subprocess.run([tool, *args], capture_output=True, timeout=timeout)
+        r = subprocess.run([*tool, *args], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         events.append({"args": args, "harness_timeout": timeout})
         save()

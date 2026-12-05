@@ -20,7 +20,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run", action="store_true")
     p.add_argument("--scratch", action="store_true")
-    p.add_argument("--tool", type=Path, default=Path("build/qle-tape"))
+    p.add_argument("--tool", type=Path, default=Path("build/tape"))
+    p.add_argument("--device", help="registry ID from tape list")
     p.add_argument("--evidence", type=Path, required=True)
     p.add_argument("--chunk-mib", type=int, default=1024)
     p.add_argument("--max-gib", type=int, default=4096)
@@ -38,7 +39,9 @@ def main():
         p.error("--run requires --scratch")
     # Never overwrite evidence from a previous or interrupted test.
     a.evidence.mkdir(parents=True, exist_ok=False)
-    tool = str(a.tool.resolve())
+    tool = [str(a.tool.resolve())]
+    if a.device:
+        tool.extend(["--device", a.device])
     report = {
         "complete": False,
         "phase": "starting",
@@ -57,7 +60,7 @@ def main():
     def command(args, input_file=None):
         t = time.monotonic()
         r = subprocess.run(
-            [tool, *args], stdin=input_file, capture_output=True, timeout=1900
+            [*tool, *args], stdin=input_file, capture_output=True, timeout=1900
         )
         event = {
             "args": args,
@@ -91,7 +94,7 @@ def main():
         expected = data.open("rb") if terminal else None
         log_path = a.evidence / f'read-{entry["index"]:05d}.log'
         with log_path.open("wb") as log:
-            proc = subprocess.Popen([tool, "read"], stdout=subprocess.PIPE, stderr=log)
+            proc = subprocess.Popen([*tool, "read"], stdout=subprocess.PIPE, stderr=log)
             selector = selectors.DefaultSelector()
             selector.register(proc.stdout, selectors.EVENT_READ)
             try:

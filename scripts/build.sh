@@ -4,6 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 mkdir -p evidence build
 python3 scripts/generate-firmware.py
+make build/tape
 clang++ -std=c++17 -Wall -Wextra -Werror tools/qle-tape.cpp tools/scsi-tape.cpp \
     -framework IOKit -framework CoreFoundation -o build/qle-tape
 # Build only. Does not sign, install, or activate the extension.

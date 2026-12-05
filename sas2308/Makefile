@@ -15,7 +15,7 @@ build/sas-tape: tools/sas-tape.cpp ../tools/scsi-tape.cpp ../tools/Tape.hpp $(wi
 build/handshake-test: tests/handshake.cpp driver/MPI2.hpp | build
 	$(CXX) $(TESTFLAGS) $< -o $@
 
-build/transport-test: tests/transport.cpp driver/Transport.hpp driver/MPI2.hpp driver/TapeCommands.hpp | build
+build/transport-test: tests/transport.cpp driver/Transport.hpp driver/MPI2.hpp driver/TapeCommands.hpp driver/TaskManagement.hpp | build
 	$(CXX) $(TESTFLAGS) $< -o $@
 
 test: build/handshake-test build/transport-test

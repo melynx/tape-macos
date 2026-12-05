@@ -82,6 +82,11 @@ try:
             raise
     report["write_seconds"] = time.monotonic() - start
     report["source_sha256"] = source.hexdigest()
+    report["after_write_position"] = command("position").strip()
+    end_object = report["start_object"] + report["bytes"] // report["block_bytes"] + 1
+    expected_end = rf"partition={report['partition']} object={end_object}\b"
+    if not re.search(expected_end, report["after_write_position"]):
+        raise RuntimeError("Tape position did not advance by the data records and final filemark")
     save()
     print("Write complete; verifying", flush=True)
     command("seek", str(report["start_object"]))
@@ -109,10 +114,12 @@ try:
     report["read_MiB_s"] = received / 1024**2 / report["read_seconds"]
     report["received_bytes"] = received
     report["restored_sha256"] = restored.hexdigest()
-    report["verified"] = (
-        received == report["bytes"] and restored.digest() == source.digest()
-    )
     report["final_position"] = command("position").strip()
+    report["verified"] = (
+        received == report["bytes"]
+        and restored.digest() == source.digest()
+        and bool(re.search(expected_end, report["final_position"]))
+    )
     save()
     if not report["verified"]:
         raise RuntimeError("Tape hash/length mismatch")

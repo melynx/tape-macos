@@ -7,8 +7,14 @@ PCIe enclosure and a directly attached LTO‑6 drive.
 
 | Adapter | Tested drive | Tape operations |
 | --- | --- | --- |
-| LSI SAS 9207-4i4e (SAS2308), build 6 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning and verified single-record append |
+| LSI SAS 9207-4i4e (SAS2308), builds 6 and 8 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning and verified single-record append |
 | QLogic QLE2560, version 0.19.0 | HP Ultrium 6-SCSI, firmware 25LS, 8 Gb Fibre Channel | Variable-block streaming reads and writes, filemarks, positioning, tape health and diagnostics |
+
+On the IBM drive, build 6 appended and read back 64 GiB from `/dev/urandom`
+in one pass each. The source and readback SHA-256 matched. The write averaged
+116.29 MiB/s including its final filemark, and the read averaged 123.13 MiB/s
+including hashing. Build 8 was tested separately for hardware interrupts,
+filemark spacing, software reconnect and recovery after a timed-out seek.
 
 The SAS driver matches PCI `1000:0087`, subsystem `1000:3030`. The FC driver matches
 `1077:2532`, subsystem `1077:015c`. Both support software safe-disconnect and reconnect.

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <string.h>
 #include "TapeCommands.hpp"
+#include "TaskManagement.hpp"
 
 namespace sas {
 inline void put16(uint8_t *p, uint16_t v) {
@@ -35,7 +36,11 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
                               frames = 16384, allocation = 65536;
     DMABuffer dma;
     unsigned requestSize = 0, replySize = 0, postIndex = 0, freeIndex = depth - 1;
-    bool online = false, pendingWrites = false;
+    bool online = false;
+    bool dirty[256]{}, tapeLUN[256]{};
+    uint8_t lunMethod[256]{};
+    // Main queue closes admission and shortens the in-flight worker deadline.
+    std::atomic<uint64_t> drainDeadline{UINT64_MAX};
     uint8_t *request() {
         return dma.bytes + requestSize;
     }
@@ -51,72 +56,197 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         put64(p + 4, address);
     }
 
-    // The caller owns reply until the next submission.
+    enum class Poll { waiting, complete, fault };
+    struct Received {
+        uint16_t smid = 0;
+        bool direct = false;
+        uint8_t data[256]{};
+    };
+    Poll poll(Received &received) {
+        auto slot = reinterpret_cast<volatile uint64_t *>(dma.bytes + post) + postIndex;
+        const uint64_t descriptor = *slot;
+        const uint32_t address = descriptor >> 32;
+        const uint8_t kind = descriptor & 15;
+        if (address == UINT32_MAX || kind == 15)
+            return (io.read(mpi2::doorbell) & mpi2::stateMask) == 0x20000000
+                       ? Poll::waiting : Poll::fault;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        received.smid = uint16_t(descriptor >> 16);
+        received.direct = kind == 0;
+        if (kind == 1) {
+            const uint32_t offset = address - uint32_t(dma.address + frames);
+            if (offset >= replies * replySize || offset % replySize)
+                return Poll::fault;
+            const uint8_t *source = dma.bytes + frames + offset;
+            const size_t len = source[2] * 4u;
+            if (len < 16 || len > replySize || len > sizeof(received.data))
+                return Poll::fault;
+            memcpy(received.data, source, len);
+            freeIndex = (freeIndex + 1) % depth;
+            put32(dma.bytes + freeRing + 4 * freeIndex, address);
+            std::atomic_thread_fence(std::memory_order_release);
+            io.write(0x48, freeIndex);
+        } else if (!received.direct || received.smid != 1) {
+            return Poll::fault;
+        }
+        *slot = UINT64_MAX;
+        postIndex = (postIndex + 1) % depth;
+        std::atomic_thread_fence(std::memory_order_release);
+        io.write(0x6c, postIndex);
+        return Poll::complete;
+    }
+    void postRequest(uint16_t smid, uint8_t flags, uint16_t handle) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        io.write(0xc0, uint32_t(smid) << 16 | flags);
+        io.write(0xc4, uint32_t(handle) << 16);
+    }
+    bool startManagement(TaskAction action, uint16_t handle, uint8_t lun) {
+        if (!online || !handle || !mpi2::le16(facts + 0x32) ||
+            mpi2::le16(facts + 0x18) < 3 || 3 * requestSize > post)
+            return false;
+        auto p = dma.bytes + 2 * requestSize;
+        memset(p, 0, requestSize);
+        put16(p, handle);
+        p[3] = 1; // MPI2_FUNCTION_SCSI_TASK_MGMT
+        p[5] = uint8_t(action);
+        p[13] = lun;
+        if (action == TaskAction::abortTask)
+            put16(p + 0x30, 1); // SMID of the active SCSI I/O
+        postRequest(2, 6, 0); // high-priority descriptor, reserved high dword zero
+        return true;
+    }
+    static bool managementGood(const Received &r, TaskAction action, uint16_t handle) {
+        return !r.direct && r.data[2] >= 7 && r.data[3] == 1 &&
+               mpi2::le16(r.data) == handle && r.data[5] == uint8_t(action) &&
+               !(mpi2::le16(r.data + 14) & 0x7fff) && (r.data[4] == 0 || r.data[4] == 8);
+    }
     bool submit(bool scsi, uint16_t handle, unsigned timeout, uint8_t *reply, size_t capacity) {
-        if (!online || stopping.load())
+        if (!online || io.now() >= drainDeadline.load())
             return false;
         const uint8_t function = request()[3];
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        io.write(0xc0, 0x00010000 | (scsi ? 0 : 8));
-        io.write(0xc4, uint32_t(handle) << 16);
+        const uint8_t lun = request()[0x35];
+        postRequest(1, scsi ? 0 : 8, handle);
         const auto deadline = io.now() + timeout;
-        while (!stopping.load() && io.now() < deadline) {
-            auto slot = reinterpret_cast<volatile uint64_t *>(dma.bytes + post) + postIndex;
-            const auto descriptor = *slot;
-            const uint32_t address = descriptor >> 32;
-            const uint8_t kind = descriptor & 15;
-            if (address == UINT32_MAX || kind == 15) {
-                uint32_t state = io.read(mpi2::doorbell);
-                if ((state & mpi2::stateMask) != 0x20000000)
+        bool done = false, timedOut = false, external = false, tmPending = false;
+        TaskAction action = TaskAction::abortTask;
+        uint64_t tmDeadline = 0;
+        while (io.now() < drainDeadline.load()) {
+            if (tmPending && io.now() >= tmDeadline)
+                break;
+            if (!timedOut && !done && io.now() >= deadline) {
+                timedOut = true;
+                if (!scsi || tmPending || !startManagement(TaskAction::abortTask, handle, lun))
                     break;
-                io.pause();
+                action = TaskAction::abortTask;
+                tmPending = true;
+                tmDeadline = io.now() + 5000;
+            }
+            if (timedOut && io.now() >= tmDeadline)
+                break; // includes original I/O still owned by firmware after abort
+            if (!tmPending && !timedOut && management.claim()) {
+                action = management.action;
+                if (action == TaskAction::abortTask &&
+                    (!scsi || activeTag != management.tag || lun != management.lun)) {
+                    management.finish(true); // no matching on-wire request
+                } else if (startManagement(action, target, management.lun)) {
+                    external = tmPending = true;
+                    tmDeadline = io.now() + 5000;
+                } else {
+                    management.finish(false);
+                }
+            }
+            Received r;
+            const auto state = poll(r);
+            if (state == Poll::waiting) {
+                io.pauseForReply();
                 continue;
             }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const auto smid = uint16_t(descriptor >> 16);
-            if (kind == 1) {
-                const uint32_t offset = address - uint32_t(dma.address + frames);
-                if (offset >= replies * replySize || offset % replySize)
-                    break;
-                const auto src = dma.bytes + frames + offset;
-                const size_t len = src[2] * 4u;
-                if (len < 16 || len > replySize)
-                    break;
-                if (smid == 1) {
-                    if (src[3] != function || len > capacity)
-                        break;
-                    memcpy(reply, src, len);
-                }
-                freeIndex = (freeIndex + 1) % depth;
-                put32(dma.bytes + freeRing + 4 * freeIndex, address);
-                std::atomic_thread_fence(std::memory_order_release);
-                io.write(0x48, freeIndex);
-            } else if (kind != 0 || !scsi || smid != 1)
+            if (state == Poll::fault)
                 break;
-            *slot = UINT64_MAX;
-            postIndex = (postIndex + 1) % depth;
-            std::atomic_thread_fence(std::memory_order_release);
-            io.write(0x6c, postIndex);
-            if (smid == 1)
-                return true;
-            if (smid != 0)
+            if (!r.smid)
+                continue;
+            if (r.smid == 2 && tmPending) {
+                bool good = managementGood(r, action, external ? target : handle);
+                if (external)
+                    management.finish(good);
+                external = tmPending = false;
+                if (!good && timedOut)
+                    break;
+            } else if (r.smid == 1 && !done) {
+                size_t len = r.data[2] * 4u;
+                if ((r.direct && !scsi) || (!r.direct && r.data[3] != function) || len > capacity)
+                    break;
+                if (!r.direct && scsi && (len < 28 || mpi2::le16(r.data) != handle))
+                    break;
+                if (r.direct)
+                    reply[2] = 0;
+                else
+                    memcpy(reply, r.data, len);
+                done = true;
+            } else {
                 break;
+            }
+            if (done && !tmPending)
+                return !timedOut;
         }
-        // A timed-out transfer may still be owned by hardware. Fence PCI DMA
-        // before reporting a completion or permitting reuse of any buffer.
-        shutdown();
+        shutdown(); // fence outstanding mappings before returning them to DriverKit
+        if (external)
+            management.finish(false);
         return false;
     }
 
   public:
     Registers io{};
-    std::atomic<bool> stopping{false};
+    Management management;
+    uint64_t activeTag = 0; // worker-owned; the framework queues carry host task tags
+    void manageIdle() {
+        if (!management.claim())
+            return;
+        if (!online || draining()) {
+            management.finish(false);
+            return;
+        }
+        const TaskAction action = management.action;
+        if (action == TaskAction::abortTask) {
+            management.finish(true);
+            return;
+        }
+        if (!startManagement(action, target, management.lun)) {
+            management.finish(false);
+            return;
+        }
+        const uint64_t deadline = io.now() + 5000;
+        while (io.now() < deadline && io.now() < drainDeadline.load()) {
+            Received r;
+            const auto state = poll(r);
+            if (state == Poll::waiting) {
+                io.pauseForReply();
+                continue;
+            }
+            if (state == Poll::complete && !r.smid)
+                continue;
+            if (state == Poll::complete && r.smid == 2) {
+                management.finish(managementGood(r, action, target));
+                return;
+            }
+            break;
+        }
+        shutdown();
+        management.finish(false);
+    }
+    bool draining() const { return drainDeadline.load() != UINT64_MAX; }
+    void beginDrain(unsigned milliseconds) {
+        const uint64_t limit = io.now() + milliseconds;
+        auto previous = drainDeadline.load();
+        while (limit < previous && !drainDeadline.compare_exchange_weak(previous, limit)) {}
+    }
+    void resume() { drainDeadline = UINT64_MAX; }
     uint16_t target = 0;
     uint64_t targetAddress = 0; // Retain the identity across PCI sessions.
     uint8_t facts[256]{};
     bool opened = false;
     Owner *owner = nullptr;
-    bool initialize() {
+    bool initialize(bool interrupts = false) {
         uint16_t command = UINT16_MAX;
         io.pci->ConfigurationRead16(4, &command);
         if (command == UINT16_MAX)
@@ -129,7 +259,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             io.write(0, 0x40000000); // exclusive PCI session; return previous IOC queues to READY
         const auto readyDeadline = io.now() + 5000;
         while ((state = io.read(0)) != UINT32_MAX && (state & mpi2::stateMask) != mpi2::ready) {
-            if (io.now() >= readyDeadline || (state & mpi2::stateMask) == 0x40000000)
+            if (draining() || io.now() >= readyDeadline || (state & mpi2::stateMask) == 0x40000000)
                 return false;
             io.pause();
         }
@@ -138,6 +268,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         postIndex = 0;
         freeIndex = depth - 1;
         target = 0;
+        memset(tapeLUN, 0, sizeof(tapeLUN));
         const uint32_t getFacts[] = {0x03000000, 0, 0};
         size_t length = 0;
         if (mpi2::exchange(io, getFacts, 3, facts, sizeof(facts), length) !=
@@ -162,6 +293,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         init[3] = 2; // host driver, IOCInit
         put16(init + 0x0c, 0x0200);
         put16(init + 0x0e, 0x1200);
+        init[0x17] = interrupts && facts[0x17] ? 1 : 0; // one reply ring on vector zero
         put16(init + 0x1a, requestSize / 4);
         put16(init + 0x1c, depth);
         put16(init + 0x1e, depth);
@@ -179,21 +311,25 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             return false;
         const auto deadline = io.now() + 5000;
         while ((io.read(0) & mpi2::stateMask) != 0x20000000) {
-            if (io.now() >= deadline)
+            if (draining() || io.now() >= deadline)
                 return false;
             io.pause();
         }
         io.write(0x48, freeIndex);
         io.write(0x6c, 0);
+        if (interrupts)
+            io.write(0x34, io.read(0x34) & ~8u); // MPI2_HIM_REPLY_INT_MASK
         online = true;
         return true;
     }
     bool shutdown() {
         bool fenced = false;
         if (online && (io.read(0) & mpi2::stateMask) == 0x20000000) {
+            io.write(0x34, io.read(0x34) | 8u);
             io.write(0, 0x40000000); // stop references to this session's rings
             const auto deadline = io.now() + 5000;
-            while (io.now() < deadline && (io.read(0) & mpi2::stateMask) == 0x20000000)
+            while (io.now() < deadline && io.now() < drainDeadline.load() &&
+                   (io.read(0) & mpi2::stateMask) == 0x20000000)
                 io.pause();
         }
         online = false;
@@ -213,20 +349,45 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         return fenced;
     }
 
-    bool disconnect() {
-        if (!online || !opened || stopping.load())
+    // The serial worker drains admitted I/O before this call. Each dirty LUN
+    // gets its own synchronous flush within a single controller-wide budget.
+    bool disconnect(unsigned budgetMs = 60000) {
+        if (!opened || !online)
             return false;
-        if (pendingWrites) {
+        const uint64_t deadline = io.now() + budgetMs;
+        for (unsigned lun = 0; lun < 256; ++lun) {
+            if (!dirty[lun])
+                continue;
+            const auto now = io.now();
+            if (now >= deadline || now >= drainDeadline.load())
+                return false;
             const uint8_t flush[6] = {0x10};
             Completion result;
-            if (!execute(target, flush, sizeof(flush), 0, 0, 0, 600000, result) || result.status)
+            if (!sequentialLUN(uint8_t(lun), lunMethod[lun]) ||
+                !execute(target, flush, sizeof(flush), 0, 0, 0, unsigned(deadline - now),
+                         result, uint8_t(lun), lunMethod[lun]) || result.status)
                 return false;
         }
         return shutdown();
     }
 
+    // Stop and sleep must fence DMA even if the drive cannot confirm a flush.
+    bool finishDrain() {
+        if (opened) {
+            const bool clean = disconnect();
+            if (opened)
+                shutdown();
+            return clean;
+        }
+        for (bool outstanding : dirty)
+            if (outstanding)
+                return false;
+        return true;
+    }
+
     bool execute(uint16_t handle, const uint8_t *cdb, unsigned length, unsigned direction, uint64_t addr,
-                 uint32_t count, unsigned timeout, Completion &result) {
+                 uint32_t count, unsigned timeout, Completion &result,
+                 uint8_t lun = 0, uint8_t method = 0) {
         if (!online || !allowedTapeCommand(cdb, length, direction, count) ||
             count > 0xffffff || (count && !addr))
             return false;
@@ -238,24 +399,32 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         p[0x14] = 0x60 / 4;
         put32(p + 0x1c, count);
         put16(p + 0x24, length);
+        p[0x34] = method;
+        p[0x35] = lun;
         const bool writing = direction == 1;
         put32(p + 0x3c, count ? (writing ? 0x01000000 : 0x02000000) : 0);
         memcpy(p + 0x40, cdb, length);
         sge(p + 0x60, count, count ? addr : UINT64_MAX, writing);
         uint8_t reply[256]{};
-        if (cdb[0] == 0x0a || (cdb[0] == 0x10 && (cdb[2] || cdb[3] || cdb[4])))
-            pendingWrites = true; // A failed write may have reached the drive.
+        if (cdb[0] == 0x0a || (cdb[0] == 0x10 && (cdb[2] || cdb[3] || cdb[4]))) {
+            dirty[lun] = true; // A failed write may have reached the drive.
+            lunMethod[lun] = method;
+        }
         if (!submit(true, handle, timeout, reply, sizeof(reply)))
             return false;
         if (!reply[2]) {
             if (cdb[0] == 0x10)
-                pendingWrites = false;
+                dirty[lun] = false;
             result.transferred = count;
             return true;
         } // direct success descriptor
         if (reply[2] * 4u < 28 || mpi2::le16(reply) != handle)
             return false;
         const unsigned status = mpi2::le16(reply + 14) & 0x7fff;
+        if ((status == 0x42 || status == 0x43) && target == handle) {
+            target = 0; // firmware invalidated this handle after link loss
+            memset(tapeLUN, 0, sizeof(tapeLUN));
+        }
         if ((status && status != 0x45) || (reply[13] & 0x0c))
             return false;
         result.status = reply[12];
@@ -270,7 +439,23 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
             memcpy(result.sense, dma.bytes + sense, n);
         }
         if (cdb[0] == 0x10 && !result.status)
-            pendingWrites = false;
+            dirty[lun] = false;
+        return true;
+    }
+
+    // A library may expose a changer or another device type at a second LUN.
+    // Qualify each new LUN before permitting any tape command to reach it.
+    bool sequentialLUN(uint8_t lun, uint8_t method) {
+        if (!online || !target)
+            return false;
+        if (tapeLUN[lun])
+            return true;
+        const uint8_t inquiry[6] = {0x12, 0, 0, 0, 96, 0};
+        Completion info;
+        if (!execute(target, inquiry, 6, 2, dma.address + config, 96, 5000, info, lun, method) ||
+            info.status || info.transferred < 36 || dma.bytes[config] != 1)
+            return false;
+        tapeLUN[lun] = true;
         return true;
     }
 
@@ -283,7 +468,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
         if (!submit(false, 0, 120000, reply, sizeof(reply)) || mpi2::le16(reply + 14) & 0x7fff)
             return false;
         uint16_t previous = 0xffff;
-        for (unsigned i = 0; i < 256 && !stopping.load(); i++) {
+        for (unsigned i = 0; i < 256 && !draining(); i++) {
             clearRequest();
             auto p = request();
             p[3] = 4;
@@ -320,6 +505,7 @@ template <class Registers, class DMABuffer, class Owner> class Transport {
                 info.transferred >= 36 && page[0] == 1) {
                 targetAddress = address;
                 target = handle;
+                tapeLUN[0] = true;
                 return true;
             }
             if (!online)

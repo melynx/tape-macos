@@ -1,15 +1,15 @@
 # Tape control and tar streams
 
-`build/qle-tape` uses macOS's SCSI task interface and currently selects only
-endpoints beneath this project's QLE2560 driver. The driver must have attached,
-initialized firmware, discovered the target and published its SCSI endpoint.
+The unified `build/tape` uses macOS's SCSI task interface for drives on either
+the QLE2560 or SAS2308. Run `list` after activating the driver to find the tape
+endpoint. SAS streaming writes require driver build 6 or later.
 
 ```sh
-build/qle-tape list
-build/qle-tape inquiry
-build/qle-tape status
-build/qle-tape position
-build/qle-tape limits
+build/tape list
+build/tape inquiry
+build/tape status
+build/tape position
+build/tape limits
 ```
 
 When multiple devices are present, select one using `--device REGISTRY_ID`.
@@ -25,16 +25,16 @@ the following write replaces data there.
 
 ```sh
 set -o pipefail
-build/qle-tape rewind
-tar --format pax -cf - folder | build/qle-tape write
-build/qle-tape safe-disconnect
+build/tape rewind
+tar --format pax -cf - folder | build/tape write
+build/tape safe-disconnect
 
 # Resume without unplugging; allow target discovery to finish.
-build/qle-tape reconnect
+build/tape reconnect
 sleep 5
-build/qle-tape status
-build/qle-tape rewind
-build/qle-tape read > restored.tar
+build/tape status
+build/tape rewind
+build/tape read > restored.tar
 mkdir -p restored
 tar -xpf restored.tar -C restored
 ```

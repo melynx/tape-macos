@@ -25,7 +25,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--scratch", action="store_true")
-    ap.add_argument("--tool", type=Path, default=Path("build/qle-tape"))
+    ap.add_argument("--tool", type=Path, default=Path("build/tape"))
+    ap.add_argument("--device", help="registry ID from tape list")
     ap.add_argument("--evidence", type=Path, required=True)
     ap.add_argument("--max-mib", type=int, default=4096 * 1024)
     ap.add_argument("--record-mib", type=int, choices=[1, 2, 4, 8], default=8)
@@ -44,7 +45,9 @@ def main():
     if not a.scratch:
         ap.error("--run requires --scratch")
     a.evidence.mkdir(parents=True, exist_ok=False)
-    tool = str(a.tool.resolve())
+    tool = [str(a.tool.resolve())]
+    if a.device:
+        tool.extend(["--device", a.device])
     stopfile = a.evidence / "STOP"
     report = {
         "phase": "starting",
@@ -59,7 +62,7 @@ def main():
         p.replace(a.evidence / "report.json")
 
     def checked(args):
-        r = subprocess.run([tool, *args], capture_output=True, timeout=1900)
+        r = subprocess.run([*tool, *args], capture_output=True, timeout=1900)
         with (a.evidence / "commands.jsonl").open("a") as log:
             log.write(
                 json.dumps(
@@ -131,7 +134,7 @@ def main():
         progress = start
         with (a.evidence / "write.log").open("wb") as log:
             proc = subprocess.Popen(
-                [tool, "--block-size", str(block), "write"],
+                [*tool, "--block-size", str(block), "write"],
                 stdin=subprocess.PIPE,
                 stderr=log,
                 stdout=log,
@@ -238,7 +241,7 @@ def main():
             a.evidence / "record-sha256.bin"
         ).open("rb") as hashes:
             proc = subprocess.Popen(
-                [tool, "--block-size", str(block), "read"],
+                [*tool, "--block-size", str(block), "read"],
                 stdout=subprocess.PIPE,
                 stderr=log,
             )

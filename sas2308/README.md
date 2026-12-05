@@ -2,13 +2,17 @@
 
 Experimental arm64 DriverKit SCSI controller for the LSI SAS 9207-4i4e
 (PCI 1000:0087, subsystem 1000:3030) in a Thunderbolt PCIe enclosure.
-The first version targets one powered-on, directly connected SAS tape drive on
-LUN 0. The controller discovers the first accessible SSP sequential-access
-device at attach. Power up the drive before attaching the controller.
+The controller discovers one directly attached SSP tape target and remembers its
+SAS address across reconnects. Build 7 repeats discovery if the drive powers on
+after the controller attaches. It qualifies additional logical units with
+INQUIRY before accepting tape I/O on them. The physical test drive uses LUN 0.
 
-The extension uses MPI2 IOC Facts and IOC Init, polled request and reply rings,
+The extension uses MPI2 IOC Facts and IOC Init, MPI2 request and reply rings,
 Port Enable, SAS Device Page 0 and SCSI INQUIRY. macOS receives a tape target
-with one outstanding request. The SCSI transport supports reads, positioning,
+with up to 32 framework requests. The worker submits tape commands in order
+with one data request on the wire and a separate firmware request slot for recovery.
+Build 8 uses reply interrupts when macOS provides an edge-triggered source and
+checks the ring on a timer if an interrupt is unavailable or missed. The SCSI transport supports reads, positioning,
 streaming WRITE(6), synchronous WRITE FILEMARKS(6), EOD spacing, unload,
 and MODE SELECT(6) for block mode. Each write transfers one tape record.
 
@@ -87,6 +91,20 @@ Leave the cable attached and run `build/sas-tape reconnect` to reopen the
 controller and rediscover the tape drive at its original SAS address. The
 control endpoint stays visible in `list` while offline. Ordinary tape commands
 resume after reconnect. Neither command positions the tape.
+
+## Shutdown and recovery in build 7
+
+Sleep and stop close admission, give active commands and dirty-LUN flushes a
+shared ten-second deadline, then fence controller DMA. A software disconnect
+has a 60-second flush budget. A flush failure is reported on explicit disconnect
+and logged during forced shutdown.
+
+A timed-out SCSI I/O first gets an MPI2 abort when the IOC has a high-priority
+credit. Both the management response and original completion must retire before
+the data buffer can be reused. On missing or malformed replies the driver fences
+the controller. Subsequent inquiry or readiness probes can rediscover the same
+SAS address. The driver also handles framework abort, abort-set, clear-set,
+clear ACA, logical-unit reset and target reset requests.
 
 ## Append and verify one record
 
