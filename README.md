@@ -10,16 +10,29 @@ PCIe enclosure and a directly attached LTO‑6 drive.
 | LSI SAS 9207-4i4e (SAS2308), builds 6 and 8 | IBM HH LTO Gen 6, scratch LTO‑5 | Fixed- and variable-block reads, streaming writes, filemarks, positioning and verified single-record append |
 | QLogic QLE2560, version 0.19.0 | HP Ultrium 6-SCSI, firmware 25LS, 8 Gb Fibre Channel | Variable-block streaming reads and writes, filemarks, positioning, tape health and diagnostics |
 
-On the IBM drive, build 6 appended and read back 64 GiB from `/dev/urandom`
-in one pass each. The source and readback SHA-256 matched. The write averaged
-116.29 MiB/s including its final filemark, and the read averaged 123.13 MiB/s
-including hashing. Build 8 was tested separately for hardware interrupts,
-filemark spacing, software reconnect and recovery after a timed-out seek.
-
 The SAS driver matches PCI `1000:0087`, subsystem `1000:3030`. The FC driver matches
 `1077:2532`, subsystem `1077:015c`. Both support software safe-disconnect and reconnect.
 These are experimental drivers. Use scratch media when evaluating writes. See the
 [SAS2308 driver guide](sas2308/README.md) and [QLE2560 compatibility notes](docs/limitations.md).
+
+## SAS2308 streaming benchmark
+
+On the M4 Pro and IBM HH LTO Gen 6 (firmware K4M1), each build appended 64 GiB from
+`/dev/urandom` at end of data on the same scratch LTO‑5 cartridge. Each run used one
+streaming write with 8 MiB records, then one streaming read from the saved starting
+position. Write timing includes the terminating filemark. Read timing includes SHA‑256
+hashing. Both runs returned exactly 68,719,476,736 bytes and matched their source hashes.
+
+| Pass | Build 6 (MiB/s) | Build 8 (MiB/s) | Throughput change | Build 8 elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Write | 116.29 | 114.93 | -1.17% | 570.23 s |
+| Read | 123.13 | 123.35 | +0.18% | 531.29 s |
+
+Build 8 used the unified `tape` tool from commit `6670a2f`.
+Its source and readback SHA‑256 was
+`d7c3e19c5754ee97e201f63e053b1011cd3cec96b2e2d557ce6377dc28afe5f1`.
+Separate build 8 hardware checks covered interrupts, filemark spacing, software
+reconnect and recovery after a timed-out seek.
 
 ## Build and use the unified CLI
 
